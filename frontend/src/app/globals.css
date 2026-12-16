@@ -1,0 +1,32 @@
+@import "tailwindcss";
+
+:root {
+  --bg-ink: #111111;
+  --bg-obsidian: #0a0a0a;
+  --bg-surface: #161616;
+  --border-subtle: #262626;
+  --text-primary: #ffffff;
+  --text-warm: #f5f3ef;
+  --text-muted: #a1a1aa;
+  --daas-pink: #ff86be;
+}
+
+@theme inline {
+  --color-background: var(--bg-ink);
+  --color-foreground: var(--text-primary);
+  --font-sans: var(--font-dm-sans);
+  --font-heading: var(--font-manrope);
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+body {
+  background-color: var(--bg-ink);
+  color: var(--text-primary);
+  font-family: var(--font-dm-sans), Arial, sans-serif;
+  line-height: 1.5;
+}
+
+h1, h2, h3 {
+  font-family: var(--font-manrope), Arial, sans-serif;
+  font-weight: 500;
+}
