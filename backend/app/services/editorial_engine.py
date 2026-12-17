@@ -118,6 +118,7 @@ def _build_deterministic_versions(
     segments: list[dict[str, Any]],
     scenes: list[dict[str, Any]],
     prefs: dict[str, Any],
+    burn_subtitles: bool = False,
 ) -> list[VersionEditPlan]:
     """Build 3 genuinely distinct, source-derived edit plans (Cinematic, Mass, Documentary)."""
     in_range = [
@@ -171,7 +172,7 @@ def _build_deterministic_versions(
         segments=in_range,
         cuts=cin_cuts,
         transitions=cin_trans,
-        subtitle_plan=SubtitlePlan(style_preset="Cinematic White", font="DM Sans", font_size=54, primary_color="#F5F3EF", highlight_color="#FF86BE", animation="word_highlight"),
+        subtitle_plan=SubtitlePlan(style_preset="Cinematic White", font="DM Sans", font_size=54, primary_color="#F5F3EF", highlight_color="#FF86BE", animation="word_highlight", burn_subtitles=burn_subtitles),
         audio_plan=AudioPlan(use_music=True, music_style="cinematic_orchestral", energy_level="medium", tempo_range="70-90 BPM", volume=0.14, ducking=True, original_audio_only=False, sound_design_note="Ducked cinematic underscore beneath dialogue"),
         colour_plan=ColourPlan(preset="warm_cinematic", contrast=1.10, saturation=1.10, brightness=0.01, gamma=1.02, vignette=True, film_grain=False),
         reframing_plan=ReframingPlan(aspect_ratio="9:16", crop_mode=prefs.get("preferred_crop_mode", "smart_subject"), crop_x_ratio=0.5),
@@ -235,7 +236,7 @@ def _build_deterministic_versions(
         segments=in_range,
         cuts=mass_cuts,
         transitions=mass_trans,
-        subtitle_plan=SubtitlePlan(style_preset="Bold Yellow", font="Montserrat", font_size=64, primary_color="#FFFFFF", highlight_color="#FACC15", animation="word_highlight"),
+        subtitle_plan=SubtitlePlan(style_preset="Bold Yellow", font="Montserrat", font_size=64, primary_color="#FFFFFF", highlight_color="#FACC15", animation="word_highlight", burn_subtitles=burn_subtitles),
         audio_plan=AudioPlan(use_music=True, music_style="high_energy_percussion", energy_level="high", tempo_range="110-130 BPM", volume=0.16, ducking=True, original_audio_only=False, sound_design_note="Punchy rhythmic bed ducked cleanly under speech"),
         colour_plan=ColourPlan(preset="dark_contrast", contrast=1.20, saturation=1.08, brightness=-0.02, gamma=0.95, vignette=False, film_grain=False),
         reframing_plan=ReframingPlan(aspect_ratio="9:16", crop_mode=prefs.get("preferred_crop_mode", "smart_subject"), crop_x_ratio=0.5),
@@ -255,7 +256,7 @@ def _build_deterministic_versions(
         segments=in_range,
         cuts=doc_cuts,
         transitions=[],
-        subtitle_plan=SubtitlePlan(style_preset="Documentary", font="Roboto Condensed", font_size=50, primary_color="#FFFFFF", highlight_color="#93C5FD", animation="sentence", background_box=True),
+        subtitle_plan=SubtitlePlan(style_preset="Documentary", font="Roboto Condensed", font_size=50, primary_color="#FFFFFF", highlight_color="#93C5FD", animation="sentence", background_box=True, burn_subtitles=burn_subtitles),
         audio_plan=AudioPlan(use_music=False, music_style="minimal", energy_level="low", tempo_range="none", volume=0.0, ducking=False, original_audio_only=True, sound_design_note="Original archival audio only"),
         colour_plan=ColourPlan(preset="natural_documentary", contrast=1.02, saturation=1.0, brightness=0.0, gamma=1.0, vignette=False, film_grain=True),
         reframing_plan=ReframingPlan(aspect_ratio="9:16", crop_mode=prefs.get("preferred_crop_mode", "smart_subject"), crop_x_ratio=0.5),
@@ -275,6 +276,9 @@ def generate_three_version_plan(
     highlight_reason: str = "",
     editorial_score: float = 80.0,
     clip_candidate_id: int | None = None,
+    video_path: str | None = None,
+    burn_subtitles: bool = False,
+    user_instructions: str = "",
 ) -> dict[str, Any]:
     """Generate and persist a 3-version HighlightEditorialPlan (cinematic, mass, documentary)."""
     with get_db() as conn:
@@ -291,16 +295,24 @@ def generate_three_version_plan(
     learned_ctx = _get_learned_editorial_context()
 
     # Build deterministic baseline first, then ask Gemini to refine editorial strategies & cuts
-    versions = _build_deterministic_versions(source_start, source_end, segments, scenes, prefs)
+    versions = _build_deterministic_versions(
+        source_start, source_end, segments, scenes, prefs, burn_subtitles=burn_subtitles
+    )
 
-    if settings.GEMINI_API_KEY.strip() and transcript_block.strip():
+    if settings.GEMINI_API_KEY.strip() and (transcript_block.strip() or video_path):
+        from app.services.editing_guides import guide_instruction, skill_bodies
+
         scene_summary = ", ".join(f"{float(sc['timestamp']):.1f}s" for sc in scenes[:12]) or "none"
+        instr_line = f"\nSTRICT USER INSTRUCTIONS (obey first, add NOTHING unrequested): {user_instructions.strip()}\n" if user_instructions.strip() else ""
+        editorial_kit, _ = skill_bodies("speech" if transcript_block.strip() else "smooth", user_instructions, include_motion=False)
         prompt = (
             f"You are an expert AI video editorial director planning 3 distinct short-form edits "
             f"for a Joseph Vijay highlight ({source_start:.2f}s to {source_end:.2f}s, total video {video_duration:.2f}s).\n"
             f"Detected scene changes across full video: {scene_summary}\n"
+            f"{instr_line}"
             f"{learned_ctx}\n"
-            f"Transcript:\n{transcript_block}\n\n"
+            + (f"Core editorial rules from installed skills:\n{editorial_kit[:6000]}\n\n" if editorial_kit else "")
+            + f"Transcript:\n{transcript_block or '(No spoken transcript — inspect visual frames carefully)'}\n\n"
             "Return JSON with keys: highlight_reason, context_summary, "
             "cinematic_explanation, mass_explanation, documentary_explanation, "
             "cinematic_opening, mass_opening, documentary_opening, "
@@ -308,25 +320,29 @@ def generate_three_version_plan(
             "mass_cuts (array of {source_in, source_out, cut_type, zoom_instruction, reason} — reorder hook first or jump-cut weak parts!). "
             "All source_in/source_out must be within [0, video_duration] and at least 1.5s long."
         )
+        req_contents: list[Any] = [prompt]
+        if video_path and video_duration > 0:
+            try:
+                from pathlib import Path as _P
+                from app.services.video_ranking_service import _contact_sheet
+
+                jpg = _contact_sheet(_P(video_path), float(video_duration))
+                if jpg:
+                    req_contents.append("Visual frames across the video (study subjects, action, camera framing):")
+                    req_contents.append(types.Part.from_bytes(data=jpg, mime_type="image/jpeg"))
+            except Exception:
+                pass
         try:
             client = _get_client()
-            resp = None
-            for m_name in [settings.GEMINI_MODEL, "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-2.5-flash"]:
-                try:
-                    resp = client.models.generate_content(
-                        model=m_name,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            temperature=0.25,
-                        ),
-                    )
-                    _log_usage(f"editorial_plan[{m_name}]", resp)
-                    break
-                except Exception:
-                    continue
-            if resp is None:
-                raise RuntimeError("All Gemini models unavailable for editorial_plan")
+            resp = client.models.generate_content(
+                model=settings.GEMINI_MODEL,
+                contents=req_contents,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.25,
+                ),
+            )
+            _log_usage("editorial_plan", resp)
 
             g_data = json.loads(_extract_json_block(resp.text or ""))
             highlight_reason = g_data.get("highlight_reason") or highlight_reason or "Meaningful complete moment"

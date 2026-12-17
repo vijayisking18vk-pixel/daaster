@@ -39,7 +39,7 @@ def import_drive(url: str, progress=None, only_ids: list[str] | None = None) -> 
             todo = todo[:MAX_FILES]
             if not todo:
                 raise RuntimeError(f"No video files found in that folder ({len(listing)} files seen). Share it as 'Anyone with the link'.")
-            vids = []
+            vids: list[tuple[Path, str]] = []
             for n, f in enumerate(todo, 1):
                 name = Path(f.path).name
                 def cb(done, total, n=n, name=name):
@@ -51,15 +51,17 @@ def import_drive(url: str, progress=None, only_ids: list[str] | None = None) -> 
                 except Exception:  # noqa: BLE001 - skip one bad file, keep the rest
                     out = None
                 if out:
-                    vids.append(Path(out))
+                    vids.append((Path(out), f"https://drive.google.com/file/d/{f.id}/view"))
         else:
             def cb1(done, total):
                 say(done / total if total else 0, 1, f"{done/1e6:.0f}" + (f"/{total/1e6:.0f}" if total else "") + " MB")
             f = gdown.download(url=url, output=tmp + "/", quiet=True, fuzzy=True, progress=cb1, timeout=60, retries=2)
-            vids = [Path(f)] if f and Path(f).suffix.lower() in VIDEO_EXT else []
+            m = re.search(r"(?:/d/|id=)([\w-]{20,})", url)
+            src_link = f"https://drive.google.com/file/d/{m.group(1)}/view" if m else url
+            vids = [(Path(f), src_link)] if f and Path(f).suffix.lower() in VIDEO_EXT else []
         if not vids:
             raise RuntimeError("Nothing downloaded. In Google Drive: Share -> General access -> 'Anyone with the link', and check the files are videos.")
-        for p in vids:
+        for p, src_link in vids:
             h = _compute_sha256(p)
             with get_db() as conn:
                 row = conn.execute("SELECT id FROM source_media WHERE file_hash = ?", (h,)).fetchone()
@@ -69,7 +71,7 @@ def import_drive(url: str, progress=None, only_ids: list[str] | None = None) -> 
             dest = dest_dir / f"{h[:12]}_{p.name}"
             shutil.move(str(p), dest)
             try:
-                rec = _register_original_file(dest, p.name, h, url, "google_drive",
+                rec = _register_original_file(dest, p.name, h, src_link, "google_drive",
                                               "Imported from the user's Google Drive", True)
                 ids.append(rec["id"])
             except Exception:  # noqa: BLE001 - skip unreadable files, keep going
@@ -81,23 +83,51 @@ def thumb_url(file_id: str, width: int = 480) -> str:
     return f"https://drive.google.com/thumbnail?id={file_id}&sz=w{width}"
 
 
+def _match_downloaded(items: list[dict]) -> list[dict]:
+    """Tag each Drive item with already_downloaded + media_id by matching source_url ID or filename."""
+    with get_db() as conn:
+        rows = conn.execute("SELECT id, file_name, source_url, file_path FROM source_media").fetchall()
+    by_name: dict[str, int] = {}
+    by_drive_id: dict[str, int] = {}
+    for r in rows:
+        if r["file_path"] and not Path(r["file_path"]).exists():
+            continue
+        by_name[str(r["file_name"] or "").lower()] = int(r["id"])
+        su = str(r["source_url"] or "")
+        m = re.search(r"(?:/d/|id=)([\w-]{20,})", su)
+        if m:
+            by_drive_id[m.group(1)] = int(r["id"])
+    out = []
+    for it in items:
+        mid = by_drive_id.get(it["id"]) or by_name.get(str(it.get("name") or "").lower())
+        out.append({**it, "already_downloaded": mid is not None, "media_id": mid})
+    return out
+
+
 def list_drive(url: str) -> list[dict]:
-    """See what is in a shared folder without downloading any video (names + Drive thumbnails)."""
+    """See what is in a shared folder without downloading any video (names + Drive thumbnails + local status)."""
     import gdown
 
     if "/folders/" not in url:
         m = re.search(r"(?:/d/|id=)([\w-]{20,})", url)
         if not m:
             raise RuntimeError("Couldn't read a file id from that link.")
-        return [{"id": m.group(1), "name": "Drive file", "thumb": thumb_url(m.group(1))}]
+        return _match_downloaded([{"id": m.group(1), "name": "Drive file", "thumb": thumb_url(m.group(1))}])
     with tempfile.TemporaryDirectory() as tmp:
         try:
             listing = gdown.download_folder(url=url, output=tmp, quiet=True, skip_download=True, timeout=30, retries=2) or []
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"Couldn't open that Drive folder. Set Share -> General access -> 'Anyone with the link'. ({str(exc)[:160]})") from exc
     vids = [f for f in listing if Path(f.path).suffix.lower() in VIDEO_EXT][:MAX_FILES]
-    return [{"id": f.id, "name": Path(f.path).name, "folder": str(Path(f.local_path).parent.name) if getattr(f, "local_path", None) else "",
-             "thumb": thumb_url(f.id)} for f in vids]
+    return _match_downloaded([
+        {
+            "id": f.id,
+            "name": Path(f.path).name,
+            "folder": str(Path(f.local_path).parent.name) if getattr(f, "local_path", None) else "",
+            "thumb": thumb_url(f.id),
+        }
+        for f in vids
+    ])
 
 
 def rank_thumbnails(files: list[dict], brief: str = "") -> list[dict]:

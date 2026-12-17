@@ -1,4 +1,4 @@
-"""FFmpeg-based lightweight scene transition detection across full video duration."""
+"""Scene transition detection powered by PySceneDetect (AdaptiveDetector) with FFmpeg fallback."""
 
 import re
 import subprocess
@@ -15,7 +15,28 @@ def detect_scene_transitions(
     threshold: float = 0.35,
     max_scenes: int = 120,
 ) -> list[dict[str, Any]]:
-    """Detect visual scene transitions using FFmpeg without loading video into RAM."""
+    """Detect visual scene transitions using PySceneDetect (AdaptiveDetector), with FFmpeg fallback."""
+    scenes: list[dict[str, Any]] = []
+    try:
+        from scenedetect import AdaptiveDetector, open_video, SceneManager
+
+        video = open_video(str(video_path))
+        sm = SceneManager()
+        sm.auto_downscale = True
+        sm.add_detector(AdaptiveDetector())
+        sm.detect_scenes(video=video, show_progress=False)
+        scene_list = sm.get_scene_list()
+        for start_tc, end_tc in scene_list[1:]:
+            ts = round(float(start_tc.get_seconds()), 2)
+            if not scenes or ts - scenes[-1]["timestamp"] >= 0.8:
+                scenes.append({"timestamp": ts, "type": "pyscenedetect_cut"})
+                if len(scenes) >= max_scenes:
+                    break
+        if scenes:
+            return scenes
+    except Exception:
+        pass
+
     ffmpeg = find_binary("ffmpeg")
     if not ffmpeg:
         return []
@@ -35,7 +56,6 @@ def detect_scene_transitions(
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     output = proc.stderr or ""
 
-    scenes: list[dict[str, Any]] = []
     for line in output.splitlines():
         if "showinfo" in line and "pts_time:" in line:
             m = _PTS_TIME_RE.search(line)

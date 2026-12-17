@@ -1,27 +1,44 @@
 "use client";
 
 import { useEffect, useState, useCallback } from "react";
-import { Upload, FolderInput, CheckCircle2, Trash2, XCircle } from "lucide-react";
+import { Upload, FolderInput, CheckCircle2, Trash2, XCircle, Music, Play } from "lucide-react";
 import {
   approveMediaRights,
   deleteMedia,
+  extractAudioFromMedia,
   getMediaList,
   importMediaFolder,
+  mediaStreamUrl,
   SourceMedia,
-  uploadMedia,
+  uploadMediaWithProgress,
 } from "@/lib/api";
 
 export default function LibraryPage() {
   const [media, setMedia] = useState<SourceMedia[]>([]);
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
+  const [queuePreviewIdx, setQueuePreviewIdx] = useState(0);
+  const [queuePreviewUrl, setQueuePreviewUrl] = useState<string | null>(null);
+  const [previewMedia, setPreviewMedia] = useState<SourceMedia | null>(null);
   const [sourceUrl, setSourceUrl] = useState("");
   const [sourceChannel, setSourceChannel] = useState("");
   const [rightsNotes, setRightsNotes] = useState("");
   const [permissionConfirmed, setPermissionConfirmed] = useState(false);
   const [folderPath, setFolderPath] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const f = files[queuePreviewIdx] ?? files[0];
+    if (!f) {
+      setQueuePreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(f);
+    setQueuePreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [files, queuePreviewIdx]);
 
   const load = useCallback(async () => {
     try {
@@ -38,24 +55,46 @@ export default function LibraryPage() {
 
   async function handleUpload(e: React.FormEvent) {
     e.preventDefault();
-    if (!file) return;
+    if (!files.length) return;
     setUploading(true);
     setMsg(null);
     setError(null);
+    const uploaded: SourceMedia[] = [];
+    const failed: string[] = [];
     try {
-      const fd = new FormData();
-      fd.append("file", file);
-      if (sourceUrl) fd.append("source_url", sourceUrl);
-      if (sourceChannel) fd.append("source_channel", sourceChannel);
-      if (rightsNotes) fd.append("rights_notes", rightsNotes);
-      fd.append("permission_confirmed", String(permissionConfirmed));
-      const created = await uploadMedia(fd);
-      setMsg(`Uploaded '${created.file_name}' (${created.rights_status}).`);
-      setFile(null);
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        setUploadProgress(`Uploading ${i + 1}/${files.length}: ${f.name} (0%)`);
+        const fd = new FormData();
+        fd.append("file", f);
+        if (sourceUrl) fd.append("source_url", sourceUrl);
+        if (sourceChannel) fd.append("source_channel", sourceChannel);
+        if (rightsNotes) fd.append("rights_notes", rightsNotes);
+        fd.append("permission_confirmed", String(permissionConfirmed));
+        try {
+          const res = await uploadMediaWithProgress(fd, (pct) =>
+            setUploadProgress(`Uploading ${i + 1}/${files.length}: ${f.name} (${pct}%)`)
+          );
+          uploaded.push(res);
+        } catch (err) {
+          failed.push(`${f.name}: ${err instanceof Error ? err.message : "Upload failed"}`);
+        }
+      }
+      if (uploaded.length > 0) {
+        const reused = uploaded.filter((u) => u.already_existed).length;
+        setMsg(
+          `Uploaded ${uploaded.length} individual video(s)${reused ? ` (${reused} already in library)` : ""}: ${uploaded.map((u) => u.file_name).join(", ")}.`
+        );
+        setPreviewMedia(uploaded[uploaded.length - 1]);
+      }
+      if (failed.length > 0) {
+        setError(`Failed (${failed.length}): ${failed.join("; ")}`);
+      }
+      setFiles([]);
+      setQueuePreviewIdx(0);
       await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed");
     } finally {
+      setUploadProgress(null);
       setUploading(false);
     }
   }
@@ -135,14 +174,42 @@ export default function LibraryPage() {
           className="p-5 bg-[#161616] border border-[#262626] space-y-3"
         >
           <h2 className="text-xs font-mono uppercase tracking-widest text-[#71717A]">
-            Upload Authorised Video
+            Upload Authorised Videos (One by One — Individually)
           </h2>
           <input
             type="file"
-            accept=".mp4,.mov,.mkv"
-            onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+            accept=".mp4,.mov,.mkv,.webm,.m4v,.avi,video/*"
+            multiple
+            onChange={(e) => {
+              const picked = Array.from(e.target.files ?? []);
+              if (picked.length) setFiles((prev) => [...prev, ...picked]);
+              e.currentTarget.value = "";
+            }}
             className="block w-full text-xs text-[#A1A1AA] file:mr-3 file:py-1.5 file:px-3 file:border file:border-[#262626] file:bg-[#111111] file:text-white"
           />
+          {files.length > 0 && (
+            <div className="p-2.5 bg-[#111111] border border-[#262626] space-y-2">
+              <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
+                <span>{files.length} file(s) ready — click to preview before uploading</span>
+                <button type="button" onClick={() => setFiles([])} className="underline text-[#FF86BE]">Clear</button>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {files.map((f, i) => (
+                  <button
+                    key={`${f.name}-${i}`}
+                    type="button"
+                    onClick={() => setQueuePreviewIdx(i)}
+                    className={`px-2 py-0.5 text-[11px] border ${i === queuePreviewIdx ? "border-[#FF86BE] text-white" : "border-[#262626] text-[#A1A1AA]"}`}
+                  >
+                    {f.name}
+                  </button>
+                ))}
+              </div>
+              {queuePreviewUrl && (
+                <video key={queuePreviewUrl} src={queuePreviewUrl} controls className="w-full max-h-48 bg-black border border-[#262626]" />
+              )}
+            </div>
+          )}
           <input
             type="text"
             value={sourceUrl}
@@ -172,13 +239,16 @@ export default function LibraryPage() {
             />
             <span>I confirm permission to edit and publish this footage.</span>
           </label>
+          {uploadProgress && (
+            <p className="text-xs font-mono text-[#FF86BE]">{uploadProgress}</p>
+          )}
           <button
             type="submit"
-            disabled={!file || uploading}
+            disabled={!files.length || uploading}
             className="flex items-center gap-2 px-4 py-2 text-xs font-medium bg-[#FF86BE] hover:bg-[#ff6eb1] text-[#111111] font-medium disabled:opacity-50 cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5" />
-            <span>{uploading ? "Uploading..." : "Upload Source Video"}</span>
+            <span>{uploading ? "Uploading..." : files.length > 1 ? `Upload ${files.length} Videos Individually` : "Upload Source Video"}</span>
           </button>
         </form>
 
@@ -200,6 +270,9 @@ export default function LibraryPage() {
             Scans the folder for MP4, MOV, and MKV files, computes SHA-256
             hashes to avoid duplicates, and inspects streams with FFprobe.
           </p>
+          {uploadProgress && (
+            <p className="text-xs font-mono text-[#FF86BE]">{uploadProgress}</p>
+          )}
           <button
             type="submit"
             disabled={!folderPath.trim() || uploading}
@@ -213,13 +286,25 @@ export default function LibraryPage() {
 
       <section className="space-y-3">
         <h2 className="text-xs font-mono uppercase tracking-widest text-[#71717A]">
-          Registered Source Media ({media.length})
+          Registered Source Media ({media.length}) — Click any video to preview or extract audio
         </h2>
+        {previewMedia && (
+          <div className="p-4 bg-[#161616] border border-[#FF86BE] space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-white font-medium">Preview: #{previewMedia.id} · {previewMedia.file_name}</span>
+              <button type="button" onClick={() => setPreviewMedia(null)} className="text-[#A1A1AA] hover:text-white underline">Close preview</button>
+            </div>
+            <video key={previewMedia.id} src={mediaStreamUrl(previewMedia.id)} controls className="w-full max-h-80 bg-black border border-[#262626]" />
+          </div>
+        )}
         <div className="space-y-2">
           {media.map((m) => (
             <div
               key={m.id}
-              className="p-4 bg-[#161616] border border-[#262626] flex flex-wrap items-center justify-between gap-4"
+              onClick={() => setPreviewMedia(m)}
+              className={`p-4 bg-[#161616] border flex flex-wrap items-center justify-between gap-4 cursor-pointer transition-colors ${
+                previewMedia?.id === m.id ? "border-[#FF86BE]" : "border-[#262626] hover:border-[#3F3F46]"
+              }`}
             >
               <div className="space-y-1">
                 <div className="text-sm font-medium text-white">
@@ -242,7 +327,30 @@ export default function LibraryPage() {
                   </span>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                <button
+                  type="button"
+                  onClick={() => setPreviewMedia(m)}
+                  className="flex items-center gap-1 px-2.5 py-1 text-xs border border-[#262626] bg-[#111111] text-white hover:border-[#FF86BE] cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 text-[#FF86BE]" />
+                  <span>Preview</span>
+                </button>
+                {Boolean(m.has_audio) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMsg("Extracting audio...");
+                      void extractAudioFromMedia(m.id)
+                        .then((t) => setMsg(`Extracted audio saved: "${t.title}"`))
+                        .catch((err) => setError(err instanceof Error ? err.message : "Extract audio failed"));
+                    }}
+                    className="flex items-center gap-1 px-2.5 py-1 text-xs border border-[#262626] bg-[#111111] text-[#F5F3EF] hover:border-[#FF86BE] cursor-pointer"
+                  >
+                    <Music className="w-3.5 h-3.5 text-[#FF86BE]" />
+                    <span>Extract Audio</span>
+                  </button>
+                )}
                 {m.rights_status !== "approved" && (
                   <button
                     type="button"

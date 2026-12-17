@@ -7,8 +7,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
@@ -67,414 +67,571 @@ class AutoEditRequest(BaseModel):
     subtitle_karaoke: bool = False  # True = colour every word as it is spoken; default colours only key words
     subtitle_size: int = Field(default=58, ge=20, le=140)
     crop_x: float = Field(default=0.5, ge=0, le=1)
-    sfx: bool = True
-    ai_music: bool | None = None  # None = Gemini decides from the guides
+    sfx: bool = False
+    ai_music: bool | None = None  # None = Gemini decides only if asked
     instructions: str = Field(default="", max_length=2000)
+    history: list[dict] = Field(default_factory=list, max_length=12)
     ref_ids: list[str] = Field(default_factory=list, max_length=6)
-    motion_graphics: str = Field(default="auto", pattern="^(auto|rich|off)$")  # titles, key-word pops
+    motion_graphics: str = Field(default="off", pattern="^(auto|rich|off)$")  # strictly optional: off by default
     follow_subject: bool = True
     reference_id: str | None = None
     keep_whole: bool = False
     client_id: int | None = None  # brand: lines, fonts, colours, logo, guidelines  # landscape clips kept whole with black bars (the user's reels do this)  # an analysed reference reel whose editing style is followed  # spec §5: the vertical crop follows the speaker (off = fixed crop_x)
     versions: bool = False  # spec §7: Cinematic, High-impact and Documentary from one shared highlight
+    media_ids: list[int] = Field(default_factory=list, max_length=20)
+    remove_original_audio: bool = False
+    music_volume: float = Field(default=0.35, ge=0.0, le=1.5)
 
 
-@router.post("/{media_id}/auto-edit")
-def start_auto_edit(media_id: int, payload: AutoEditRequest):
+class DriveAutoEditRequest(AutoEditRequest):
+    url: str
+    permission_confirmed: bool = False
+    file_ids: list[str] = Field(default_factory=list, max_length=100)
+    max_videos: int = Field(default=8, ge=1, le=20)
+
+
+def _load_sources_meta(ordered_ids: list[int]) -> list[dict]:
+    sources_meta: list[dict] = []
     with get_db() as conn:
-        media = conn.execute("SELECT * FROM source_media WHERE id = ?", (media_id,)).fetchone()
-    if not media:
-        raise HTTPException(status_code=404, detail="Video not found.")
-    if not media["permission_confirmed"]:
-        raise HTTPException(status_code=403, detail="Confirm you have rights to this video first.")
-    src = Path(media["file_path"])
-    if not src.exists():
-        raise HTTPException(status_code=404, detail="Video file is missing on disk.")
+        for mid in ordered_ids:
+            row = conn.execute("SELECT * FROM source_media WHERE id = ?", (mid,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail=f"Video {mid} not found.")
+            if not row["permission_confirmed"]:
+                raise HTTPException(status_code=403, detail=f"Confirm you have rights to video {mid} first.")
+            p = Path(row["file_path"])
+            if not p.exists():
+                raise HTTPException(status_code=404, detail=f"Video file {mid} is missing on disk.")
+            sources_meta.append({
+                "media_id": int(row["id"]),
+                "src": p,
+                "duration": float(row["duration_seconds"] or 0),
+                "has_audio": bool(row["has_audio"]),
+                "row": dict(row),
+            })
+    return sources_meta
 
-    task_id = f"quick-{uuid.uuid4().hex[:10]}"
-    name = f"quick_{media_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
-    _JOBS[task_id] = {"status": "running", "file": name}
-    set_progress(task_id, "Starting", 2, "Preparing your video")
 
-    def work() -> None:
-        nonlocal payload
-        from app.services.editing_guides import set_user_brief
+def _run_auto_edit_pipeline(
+    task_id: str,
+    sources_meta: list[dict],
+    payload: AutoEditRequest,
+    name: str,
+    extra_result: dict | None = None,
+) -> None:
+    media = sources_meta[0]["row"]
+    src = sources_meta[0]["src"]
+    media_id = sources_meta[0]["media_id"]
 
-        set_user_brief("")
-        from app.services import client_service as cs
+    from app.services.editing_guides import set_user_brief
 
-        client = cs.get(payload.client_id) if payload.client_id else None
-        cs.set_current(client)
-        if client:  # the client's typography and colours for captions
-            c = client.get("colors") or {}
-            payload = payload.model_copy(update={k: v for k, v in {
-                "subtitle_font": client.get("tamil_font") or client.get("font") or None,
-                "subtitle_color": c.get("text"), "subtitle_highlight": c.get("highlight")}.items() if v})
-        from app.services.editing_guides import set_user_refs
+    set_user_brief("")
+    from app.services import client_service as cs
 
-        refs = [(REFS_DIR / f"{r}.jpg").read_bytes() for r in payload.ref_ids
-                if _REF_RE.match(r) and (REFS_DIR / f"{r}.jpg").exists()]
-        set_user_refs(refs)
-        understood = None
-        try:
-            from app.services.studio_service import burn_subtitles, get_transcript, speech_edit
+    client = cs.get(payload.client_id) if payload.client_id else None
+    cs.set_current(client)
+    if client:  # the client's typography and colours for captions
+        c = client.get("colors") or {}
+        payload = payload.model_copy(update={k: v for k, v in {
+            "subtitle_font": client.get("tamil_font") or client.get("font") or None,
+            "subtitle_color": c.get("text"), "subtitle_highlight": c.get("highlight")}.items() if v})
+    from app.services.editing_guides import set_user_refs
 
-            if payload.instructions.strip():
-                from app.services.instruction_service import interpret
+    refs = [(REFS_DIR / f"{r}.jpg").read_bytes() for r in payload.ref_ids
+            if _REF_RE.match(r) and (REFS_DIR / f"{r}.jpg").exists()]
+    set_user_refs(refs)
+    understood = None
+    try:
+        from app.services.studio_service import burn_subtitles, get_transcript, speech_edit
 
-                set_progress(task_id, "Reading your instructions", 4, "Gemini is reading what you asked for")
-                cur = payload.model_dump(include={"style", "target_seconds", "format", "subtitles",
-                                                  "start_seconds", "end_seconds", "sfx"})
-                try:
-                    plan = interpret(payload.instructions, cur, float(media["duration_seconds"] or 0))
-                    payload = payload.model_copy(update=plan["changes"])
-                    set_user_brief(f"{payload.instructions.strip()}\n(Brief: {plan['brief']})"
-                                   + (f"\n({len(refs)} reference photos attached: match them.)" if refs else ""))
-                    understood = {"text": plan["understood"], "changes": plan["changes"]}
-                except Exception as exc:  # noqa: BLE001 - spec §17: never edit while ignoring the user's instructions
-                    busy = any(x in str(exc) for x in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
-                    raise RuntimeError(
-                        ("Gemini is overloaded right now (tried 5 times over about a minute), so it couldn't read your "
-                         "instructions. Nothing was edited - please press the button again in a minute.") if busy else
-                        f"Gemini couldn't read your instructions ({str(exc)[:120]}). Nothing was edited.") from exc
+        if payload.instructions.strip():
+            from app.services.instruction_service import interpret
 
-            ref = None
-            if payload.reference_id:
-                from app.services import reference_service as refsvc
-                from app.services.editing_guides import user_brief
+            set_progress(task_id, "Reading your instructions", 4, "Gemini is reading what you asked for")
+            cur = payload.model_dump(include={"style", "target_seconds", "format", "subtitles",
+                                              "start_seconds", "end_seconds", "sfx"})
+            try:
+                plan = interpret(payload.instructions, cur, float(media["duration_seconds"] or 0), history=payload.history)
+                payload = payload.model_copy(update=plan["changes"])
+                set_user_brief(f"{payload.instructions.strip()}\n(Brief: {plan['brief']})"
+                               + (f"\n({len(refs)} reference photos attached: match them.)" if refs else ""))
+                understood = {"text": plan["understood"], "changes": plan["changes"]}
+            except Exception as exc:  # noqa: BLE001 - spec §17: never edit while ignoring the user's instructions
+                busy = any(x in str(exc) for x in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"))
+                raise RuntimeError(
+                    ("Gemini is overloaded right now (tried 5 times over about a minute), so it couldn't read your "
+                     "instructions. Nothing was edited - please press the button again in a minute.") if busy else
+                    f"Gemini couldn't read your instructions ({str(exc)[:120]}). Nothing was edited.") from exc
 
-                ref = refsvc.load(payload.reference_id) if _REF_RE.match(payload.reference_id) else None
-                if ref:
-                    set_user_brief((user_brief() + "\n\n" if user_brief() else "") + refsvc.brief(ref))
-            dur, audio = float(media["duration_seconds"] or 0), bool(media["has_audio"])
-            from app.services.edl import AudioPlan, build as build_edl, reset_warnings, snap_audio_window, take_warnings, warn
+        ref = None
+        if payload.reference_id:
+            from app.services import reference_service as refsvc
+            from app.services.editing_guides import user_brief
 
-            reset_warnings()
-            rs = min(payload.start_seconds, max(0.0, dur - 5))
-            re_ = min(payload.end_seconds or dur, dur)
-            # The requested length always wins: if the chosen part is shorter than the edit,
-            # widen it around the selection (the selection is the focus, not a hard limit).
+            ref = refsvc.load(payload.reference_id) if _REF_RE.match(payload.reference_id) else None
+            if ref:
+                set_user_brief((user_brief() + "\n\n" if user_brief() else "") + refsvc.brief(ref))
+        dur = float(media["duration_seconds"] or 0)
+        total_dur = sum(s["duration"] for s in sources_meta)
+        audio = any(s["has_audio"] for s in sources_meta)
+        from app.services.edl import AudioPlan, build as build_edl, reset_warnings, snap_audio_window, take_warnings, warn
+
+        reset_warnings()
+        rs = min(payload.start_seconds, max(0.0, dur - 5))
+        re_ = min(payload.end_seconds or dur, dur)
+        if len(sources_meta) == 1:
             want = payload.target_seconds * 1.6
             if re_ - rs < want:
                 mid = (rs + re_) / 2
                 rs = max(0.0, mid - want / 2)
                 re_ = min(dur, rs + want)
                 rs = max(0.0, re_ - want)
-            if dur < payload.target_seconds:
-                raise RuntimeError(f"This video is only {dur:.0f}s long, so it can't make a {payload.target_seconds:.0f}s edit.")
-            if re_ - rs < 5:
-                raise RuntimeError("The time range is shorter than 5 seconds.")
-            if payload.follow_subject and abs(payload.crop_x - 0.5) < 1e-6:
-                payload = payload.model_copy(update={"crop_x": -1.0})  # -1 = follow the speaker
-            # Spec §11: the typed text as fixed rules - enforced before rendering, checked after.
-            from app.services import constraints as cons
+        if total_dur < payload.target_seconds:
+            raise RuntimeError(f"Selected video(s) total {total_dur:.0f}s, so they can't make a {payload.target_seconds:.0f}s edit.")
+        if len(sources_meta) == 1 and re_ - rs < 5:
+            raise RuntimeError("The time range is shorter than 5 seconds.")
+        if payload.follow_subject and abs(payload.crop_x - 0.5) < 1e-6:
+            payload = payload.model_copy(update={"crop_x": -1.0})  # -1 = follow the speaker
+        from app.services import constraints as cons
 
-            rules = cons.parse(payload.instructions)
-            upd: dict = {}
-            cons.enforce(rules, {}, upd)
-            if upd:
-                payload = payload.model_copy(update=upd)
-            rs0, re0 = rs, re_
-            shared: dict = {}
+        rules = cons.parse(payload.instructions)
+        upd: dict = {}
+        cons.enforce(rules, {}, upd)
+        if upd:
+            payload = payload.model_copy(update=upd)
+        rs0, re0 = rs, re_
+        shared: dict = {}
 
-            def el_key() -> bool:
-                from app.services import elevenlabs_service as _el
+        def el_key() -> bool:
+            from app.services import elevenlabs_service as _el
 
-                return bool(_el.key())
+            return bool(_el.key())
 
-            def render_version(variant: str | None, name: str) -> dict:
-                rs, re_ = rs0, re0
-                style = payload.style
-                if variant:
-                    # Speech footage: all three versions are cut from his lines. Otherwise map to the shot styles.
-                    style = "speech" if (bool(media["has_audio"]) and _has_speech()) else (
-                        "mass" if variant == "high_impact" else "smooth")
-                out = QUICK_DIR / name
-                music = None
-                if payload.music_id:
-                    with get_db() as conn:
-                        mrow = conn.execute("SELECT file_path FROM music_library WHERE id = ?", (payload.music_id,)).fetchone()
-                    if not mrow or not Path(mrow["file_path"]).exists():
-                        raise RuntimeError("That music track is missing.")
-                    music = Path(mrow["file_path"])
-                # The transcript is also needed to start and end the sound on whole sentences (spec §4).
-                need_text = payload.subtitles or style == "speech" or (audio and not music)
-                segments = get_transcript(media, task_id) if need_text else []
-                from app.services.edit_planner import plan_edit, set_plan
+        def render_version(variant: str | None, name: str) -> dict:
+            rs, re_ = rs0, re0
+            style = payload.style
+            if variant:
+                style = "speech" if (bool(media["has_audio"]) and _has_speech()) else (
+                    "mass" if variant == "high_impact" else "smooth")
+            out = QUICK_DIR / name
+            music = None
+            if payload.music_id:
+                with get_db() as conn:
+                    mrow = conn.execute("SELECT file_path FROM music_library WHERE id = ?", (payload.music_id,)).fetchone()
+                if not mrow or not Path(mrow["file_path"]).exists():
+                    raise RuntimeError("That music track is missing.")
+                music = Path(mrow["file_path"])
+            need_text = payload.subtitles or style == "speech" or (audio and not music)
+            segments = get_transcript(media, task_id) if (need_text and len(sources_meta) == 1) else []
+            from app.services.edit_planner import plan_edit, set_plan
+            from app.services.ffprobe import find_binary
+            from app.services.quick_edit_service import analyze_audio_dynamics
 
-                set_progress(task_id, "Gemini is planning the edit from your skills", 6,
-                             "Pace, transitions, colour, zoom and flashes from your guides")
-                spoken = " ".join(str(x.get("text", "")) for x in segments
-                                  if rs <= float(x.get("start", 0)) <= re_) if segments else ""
-                eplan = plan_edit(style, payload.target_seconds, payload.format, transcript=spoken)
-                if variant:
-                    from app.services.edit_planner import VERSIONS
-
-                    eplan = {**eplan, **{k: v for k, v in VERSIONS[variant].items() if k not in ("label", "why")}}
-                    if variant == "documentary" or not el_key():
-                        eplan["music"] = "none"
-                if ref:  # the reference reel's look, measured and watched, over Gemini's general plan
-                    if ref.get("pace") in ("slow", "medium", "fast"):
-                        eplan["pace"] = ref["pace"]
-                    if ref.get("grade"):
-                        eplan["grade"] = ref["grade"]
-                    tr = [t for t in ref.get("transitions") or [] if isinstance(t, str)]
-                    if tr:
-                        eplan["transitions"] = tr
-                    eplan["reference"] = ref.get("summary", "")
-                if payload.motion_graphics == "off":
-                    eplan.update(titles_off=True, pops=False)
-                elif payload.motion_graphics == "rich":
-                    eplan.update(titles_off=False, pops=True)
-                if payload.keep_whole:
-                    eplan["keep_whole"] = True
-                cons.enforce(rules, eplan, {})  # the user's typed rules beat the plan and the version recipe
-                set_plan(eplan)
-                if style == "speech" and segments:
-                    from app.services.studio_service import story_edit
-
-                    info = story_edit(src, media, out, payload.target_seconds, payload.format, rs, re_, segments, task_id, music,
-                                      payload.crop_x, variant=variant, shared=shared)
-                elif style == "speech":
-                    info = speech_edit(src, media, out, payload.target_seconds, payload.format, rs, re_, segments, task_id, music, payload.crop_x)
-                else:
-                    # Smooth / Mass: pictures cut on the beat over one continuous stretch of his sound.
-                    # Start that sound on a sentence start and end it on a sentence end (spec §4, §6).
-                    tgt = payload.target_seconds
-                    win = None
-                    if segments and audio and not music and payload.instructions.strip():
-                        from app.services.studio_service import pick_window
-
-                        if "window" not in shared:
-                            set_progress(task_id, "Gemini is choosing the part you asked for", 30, "Whole sentences only")
-                            shared["window"] = pick_window(segments, rs, re_, tgt)  # raises if Gemini stays down
-                        win = shared["window"]
-                    win = win or (snap_audio_window(segments, rs, re_, tgt) if (segments and audio and not music) else None)
-                    if win:
-                        rs, tgt = win[0], win[1] - win[0] + (0.3 if style == "mass" else 0.0)
-                    elif audio and not music:
-                        warn("No run of whole sentences fits the requested length here, so the sound may start or end mid-sentence.")
-                    if style == "mass":
-                        info = mass_reel(src, dur, audio, out, payload.format, task_id, tgt, rs, re_, music, payload.crop_x)
-                    else:
-                        info = auto_edit(src, dur, audio, out, tgt, payload.format, task_id, rs, re_, music, payload.crop_x)
-                rep = info.get("reframe") or {}
-                if rep.get("mode") == "follow speaker":
-                    if rep.get("low_confidence"):
-                        warn(f"Couldn't see his face clearly in {rep['low_confidence']} of {len(rep['parts'])} parts, so those are centred - check the framing.")
-                    if rep.get("two_people"):
-                        warn(f"Two people are in the shot in {rep['two_people']} parts; the crop follows the one it was already on - check nobody important is cut out.")
-                # Spec §12: the cut list as a typed, validated EDL.
-                try:
-                    edl = build_edl(style, dur, float(info["duration"]),
-                                    AudioPlan(**info.pop("edl_audio", {"mode": "cut_with_picture"})),
-                                    info.pop("edl_segments", []), segments)
-                    info["edl"] = edl.model_dump()
-                    if not edl.ok:
-                        warn("The edit plan failed a check: " + "; ".join(c.detail for c in edl.checks if c.status == "FAIL"))
-                except Exception as exc:  # noqa: BLE001
-                    warn(f"The edit plan couldn't be validated: {str(exc)[:160]}")
-                info["subtitles"] = False
-                segs = info.pop("edit_segments", None) or segments
-                if payload.subtitles and info.get("audio_start") is None:
-                    info["subtitle_note"] = "Subtitles skipped: the music track replaces the speech in this style."
-                elif payload.subtitles:
-                    set_progress(task_id, "Adding subtitles", 88, "Word-by-word captions")
-                    info["subtitles"] = burn_subtitles(
-                        out, segs, info["audio_start"], float(info["duration"]), payload.format,
-                        font=payload.subtitle_font, color=payload.subtitle_color,
-                        highlight=payload.subtitle_highlight, size=payload.subtitle_size,
-                        karaoke=payload.subtitle_karaoke,
-                        keywords=(eplan.get("keywords") or []) if eplan.get("highlight_keywords", True) else [],
+            audio_for_analysis = music or (src if (audio and not payload.remove_original_audio) else None)
+            audio_map = None
+            if audio_for_analysis:
+                ffmpeg_bin = find_binary("ffmpeg")
+                if ffmpeg_bin:
+                    set_progress(task_id, "Studying audio highs & beats", 4, "Detecting tempo, drops and peak energy")
+                    audio_map = analyze_audio_dynamics(
+                        ffmpeg_bin,
+                        audio_for_analysis,
+                        180 if music else min(dur, 180),
+                        0.0 if music else rs,
                     )
-                    if info.get("edl"):
-                        from app.services.edl import caption_checks
 
-                        info["edl"]["checks"] += caption_checks(segs, float(info["audio_start"]), float(info["duration"]))
-                a0 = info.get("audio_start")
-                # Titles must match what is heard in THIS edit: keep one only if its words are spoken inside
-                # the part that was used, or the user typed them.
-                heard = " ".join(str(x.get("text", "")) for x in segs
-                                 if a0 is not None and a0 - 0.5 <= float(x.get("start", 0)) <= a0 + float(info["duration"]))
-                typed = payload.instructions or ""
+            set_progress(task_id, "Gemini is studying audio & skills to plan the edit", 6,
+                         "Syncing cuts, transitions, colour, zoom and flashes to your audio highs & guides")
+            spoken = " ".join(str(x.get("text", "")) for x in segments
+                              if rs <= float(x.get("start", 0)) <= re_) if segments else ""
+            eplan = plan_edit(
+                style,
+                payload.target_seconds,
+                payload.format,
+                transcript=spoken,
+                video_path=src,
+                video_duration=dur,
+                want_motion_graphics=(payload.motion_graphics != "off"),
+                audio_map=audio_map,
+                audio_path=audio_for_analysis,
+                audio_start=(0.0 if music else rs),
+            )
+            if variant:
+                from app.services.edit_planner import VERSIONS
 
-                def _norm(t: str) -> str:
-                    return "".join(ch for ch in t.lower() if ch.isalnum())
+                eplan = {**eplan, **{k: v for k, v in VERSIONS[variant].items() if k not in ("label", "why")}}
+                if variant == "documentary" or not el_key():
+                    eplan["music"] = "none"
+            if ref:
+                if ref.get("pace") in ("slow", "medium", "fast"):
+                    eplan["pace"] = ref["pace"]
+                if ref.get("grade"):
+                    eplan["grade"] = ref["grade"]
+                tr = [t for t in ref.get("transitions") or [] if isinstance(t, str)]
+                if tr:
+                    eplan["transitions"] = tr
+                eplan["reference"] = ref.get("summary", "")
+            if payload.motion_graphics == "off":
+                eplan.update(titles_off=True, pops=False)
+            elif payload.motion_graphics == "rich":
+                eplan.update(titles_off=False, pops=True)
+            if payload.keep_whole:
+                eplan["keep_whole"] = True
+            cons.enforce(rules, eplan, {})
+            set_plan(eplan)
+            if style == "speech" and len(sources_meta) > 1:
+                from app.services.studio_service import story_edit_multi
 
-                mg = [t for t in (eplan.get("titles") or [])
-                      if _norm(t["text"]) and (_norm(t["text"]) in _norm(heard) or _norm(t["text"]) in _norm(typed))]
-                kws = list(eplan.get("keywords") or [])
-                ref_paths = [REFS_DIR / f"{r}.jpg" for r in payload.ref_ids
-                             if _REF_RE.match(r) and (REFS_DIR / f"{r}.jpg").exists()]
-                img_cues: list = []
-                if heard.strip() and (not mg or ref_paths or payload.motion_graphics == "rich"):
-                    from app.services.edit_planner import titles_for
+                info = story_edit_multi(sources_meta, out, payload.target_seconds, payload.format, task_id, music,
+                                        payload.crop_x, remove_original_audio=payload.remove_original_audio,
+                                        music_volume=payload.music_volume)
+            elif style == "speech" and segments and len(sources_meta) == 1:
+                from app.services.studio_service import story_edit
 
-                    # Shared by all versions: same moment, same graphics choices (spec §7).
-                    picked = shared.get("picked") or titles_for(heard, style, typed, len(ref_paths))
-                    if ref_paths and not picked.get("images") and "picked" not in shared:  # one retry for the photo moment
-                        again = titles_for(heard, style, typed, len(ref_paths))
-                        if again.get("images"):
-                            picked = {**picked, "images": again["images"]}
-                    shared["picked"] = picked
+                info = story_edit(src, media, out, payload.target_seconds, payload.format, rs, re_, segments, task_id, music,
+                                  payload.crop_x, variant=variant, shared=shared,
+                                  remove_original_audio=payload.remove_original_audio,
+                                  music_volume=payload.music_volume)
+            elif style == "speech" and len(sources_meta) == 1:
+                info = speech_edit(src, media, out, payload.target_seconds, payload.format, rs, re_, segments, task_id, music, payload.crop_x,
+                                   remove_original_audio=payload.remove_original_audio,
+                                   music_volume=payload.music_volume)
+            else:
+                tgt = payload.target_seconds
+                win = None
+                if len(sources_meta) == 1 and segments and audio and not music and not payload.remove_original_audio and payload.instructions.strip():
+                    from app.services.studio_service import pick_window
+
+                    if "window" not in shared:
+                        set_progress(task_id, "Gemini is choosing the part you asked for", 30, "Whole sentences only")
+                        shared["window"] = pick_window(segments, rs, re_, tgt)
+                    win = shared["window"]
+                win = win or (snap_audio_window(segments, rs, re_, tgt) if (len(sources_meta) == 1 and segments and audio and not music and not payload.remove_original_audio) else None)
+                if win:
+                    rs, tgt = win[0], win[1] - win[0] + (0.3 if style == "mass" else 0.0)
+                elif len(sources_meta) == 1 and audio and not music and not payload.remove_original_audio:
+                    warn("No run of whole sentences fits the requested length here, so the sound may start or end mid-sentence.")
+                extra_src = [{"media_id": s["media_id"], "src": s["src"], "duration": s["duration"], "has_audio": s["has_audio"]} for s in sources_meta]
+                if style == "mass":
+                    info = mass_reel(src, dur, audio, out, payload.format, task_id, tgt, rs, re_, music, payload.crop_x,
+                                     extra_sources=extra_src,
+                                     remove_original_audio=payload.remove_original_audio,
+                                     music_volume=payload.music_volume,
+                                     audio_map=audio_map)
+                else:
+                    info = auto_edit(src, dur, audio, out, tgt, payload.format, task_id, rs, re_, music, payload.crop_x,
+                                     extra_sources=extra_src,
+                                     remove_original_audio=payload.remove_original_audio,
+                                     music_volume=payload.music_volume,
+                                     audio_map=audio_map)
+            rep = info.get("reframe") or {}
+            if rep.get("mode") == "follow speaker":
+                if rep.get("low_confidence"):
+                    warn(f"Couldn't see his face clearly in {rep['low_confidence']} of {len(rep['parts'])} parts, so those are centred - check the framing.")
+                if rep.get("two_people"):
+                    warn(f"Two people are in the shot in {rep['two_people']} parts; the crop follows the one it was already on - check nobody important is cut out.")
+            try:
+                edl = build_edl(style, dur, float(info["duration"]),
+                                AudioPlan(**info.pop("edl_audio", {"mode": "cut_with_picture"})),
+                                info.pop("edl_segments", []), segments)
+                info["edl"] = edl.model_dump()
+                if not edl.ok:
+                    warn("The edit plan failed a check: " + "; ".join(c.detail for c in edl.checks if c.status == "FAIL"))
+            except Exception as exc:  # noqa: BLE001
+                warn(f"The edit plan couldn't be validated: {str(exc)[:160]}")
+            info["subtitles"] = False
+            segs = info.pop("edit_segments", None) or segments
+            if payload.subtitles and info.get("audio_start") is None:
+                info["subtitle_note"] = "Subtitles skipped: the music track replaces the speech in this style."
+            elif payload.subtitles:
+                set_progress(task_id, "Adding subtitles", 88, "Word-by-word captions")
+                info["subtitles"] = burn_subtitles(
+                    out, segs, info["audio_start"], float(info["duration"]), payload.format,
+                    font=payload.subtitle_font, color=payload.subtitle_color,
+                    highlight=payload.subtitle_highlight, size=payload.subtitle_size,
+                    karaoke=payload.subtitle_karaoke,
+                    keywords=(eplan.get("keywords") or []) if eplan.get("highlight_keywords", True) else [],
+                )
+                if info.get("edl"):
+                    from app.services.edl import caption_checks
+
+                    info["edl"]["checks"] += caption_checks(segs, float(info["audio_start"]), float(info["duration"]))
+            a0 = info.get("audio_start")
+            heard = " ".join(str(x.get("text", "")) for x in segs
+                             if a0 is not None and a0 - 0.5 <= float(x.get("start", 0)) <= a0 + float(info["duration"]))
+            typed = payload.instructions or ""
+
+            def _norm(t: str) -> str:
+                return "".join(ch for ch in t.lower() if ch.isalnum())
+
+            mg = [t for t in (eplan.get("titles") or [])
+                  if _norm(t["text"]) and (_norm(t["text"]) in _norm(heard) or _norm(t["text"]) in _norm(typed))]
+            kws = list(eplan.get("keywords") or [])
+            ref_paths = [REFS_DIR / f"{r}.jpg" for r in payload.ref_ids
+                         if _REF_RE.match(r) and (REFS_DIR / f"{r}.jpg").exists()]
+            img_cues: list = []
+            if (payload.motion_graphics != "off" and heard.strip() and (not mg or payload.motion_graphics == "rich")) or (heard.strip() and ref_paths):
+                from app.services.edit_planner import titles_for
+
+                picked = shared.get("picked") or titles_for(heard, style, typed, len(ref_paths))
+                if ref_paths and not picked.get("images") and "picked" not in shared:
+                    again = titles_for(heard, style, typed, len(ref_paths))
+                    if again.get("images"):
+                        picked = {**picked, "images": again["images"]}
+                shared["picked"] = picked
+                if payload.motion_graphics != "off":
                     if not mg:
                         mg, kws = picked["titles"], picked["keywords"] or kws
-                    elif payload.motion_graphics == "rich":  # more graphics: add Gemini's key words to the plan's
+                    elif payload.motion_graphics == "rich":
                         kws = list(dict.fromkeys([*kws, *(picked.get("keywords") or [])]))
-                    img_cues = picked.get("images", [])
-                    if ref_paths and not img_cues:
-                        info["images_note"] = "Gemini didn't name a moment for your photo, so it wasn't added."
-                eplan["keywords"] = kws
-                # Graphics live on the picture only - never over the black frames at the end of a Mass reel.
-                vis_end = float(info.pop("content_end", None) or info["duration"])
-                if eplan.get("keywords") and segs and a0 is not None and eplan.get("pops", True):
-                    from app.services.studio_service import find_phrase_times
+                img_cues = picked.get("images", [])
+                if ref_paths and not img_cues:
+                    info["images_note"] = "Gemini didn't name a moment for your photo, so it wasn't added."
+            eplan["keywords"] = kws
+            vis_end = float(info.pop("content_end", None) or info["duration"])
+            if eplan.get("keywords") and segs and a0 is not None and eplan.get("pops", True):
+                from app.services.studio_service import find_phrase_times
 
-                    mg += find_phrase_times(segs, eplan["keywords"], float(a0), vis_end)
-                if img_cues and segs and a0 is not None:
-                    from app.services.studio_service import burn_images, find_phrase_times
+                mg += find_phrase_times(segs, eplan["keywords"], float(a0), vis_end)
+            if img_cues and segs and a0 is not None:
+                from app.services.studio_service import burn_images, find_phrase_times
 
-                    placed = []
-                    for c in img_cues:
-                        hit = find_phrase_times(segs, [c["phrase"]], float(a0), float(info["duration"]))
-                        if hit and 0 <= c["ref"] < len(ref_paths):
-                            placed.append({"path": ref_paths[c["ref"]], "at": hit[0]["at"], "phrase": c["phrase"]})
-                    if placed:
-                        set_progress(task_id, "Motion graphics", 83, "Your photos on the moments you asked for")
-                        info["images"] = burn_images(out, placed, float(info["duration"]), payload.format)
-                        mg = [t for t in mg if all(abs(t.get("at", -9) - p["at"]) > 3.2 for p in placed)]
-                        mg = [t for t in mg if t.get("kind") == "pop" or all(
-                            not (0 <= p["at"] - {"start": 0.25, "middle": float(info["duration"]) * 0.5 - 1.2,
-                                                  "end": float(info["duration"]) - 3.4}[t.get("when", "start")] <= 3.0) for p in placed)]
-                    else:
-                        info["images_note"] = "Couldn't find the moment for your photo in the speech that was used."
-                if eplan.get("titles_off"):
-                    mg = []
-                if mg:
-                    from app.services.studio_service import burn_titles
+                placed = []
+                for c in img_cues:
+                    hit = find_phrase_times(segs, [c["phrase"]], float(a0), float(info["duration"]))
+                    if hit and 0 <= c["ref"] < len(ref_paths):
+                        placed.append({"path": ref_paths[c["ref"]], "at": hit[0]["at"], "phrase": c["phrase"]})
+                if placed:
+                    set_progress(task_id, "Motion graphics", 83, "Your photos on the moments you asked for")
+                    info["images"] = burn_images(out, placed, float(info["duration"]), payload.format)
+                    mg = [t for t in mg if all(abs(t.get("at", -9) - p["at"]) > 3.2 for p in placed)]
+                    mg = [t for t in mg if t.get("kind") == "pop" or all(
+                        not (0 <= p["at"] - {"start": 0.25, "middle": float(info["duration"]) * 0.5 - 1.2,
+                                              "end": float(info["duration"]) - 3.4}[t.get("when", "start")] <= 3.0) for p in placed)]
+                else:
+                    info["images_note"] = "Couldn't find the moment for your photo in the speech that was used."
+            if eplan.get("titles_off"):
+                mg = []
+            if mg:
+                from app.services.studio_service import burn_titles
 
-                    set_progress(task_id, "Motion graphics", 84, "Animated titles and key-word pops")
-                    mg = [t for t in mg if t.get("kind") != "pop" or float(t.get("at", 0)) + 1.0 <= vis_end]
-                    info["titles"] = burn_titles(out, mg, vis_end, payload.format,
-                                                 payload.subtitle_font)
-                if client and not eplan.get("titles_off"):
-                    from app.services.studio_service import burn_end_card
+                set_progress(task_id, "Motion graphics", 84, "Animated titles and key-word pops")
+                mg = [t for t in mg if t.get("kind") != "pop" or float(t.get("at", 0)) + 1.0 <= vis_end]
+                info["titles"] = burn_titles(out, mg, vis_end, payload.format,
+                                             payload.subtitle_font)
+            if client and not eplan.get("titles_off"):
+                from app.services.studio_service import burn_end_card
 
-                    set_progress(task_id, "Motion graphics", 85, f"{client['name']}'s closing card")
-                    info["end_card"] = burn_end_card(out, vis_end, payload.format)
-                    info["client"] = client["name"]
-                from app.services import elevenlabs_service as el
+                set_progress(task_id, "Motion graphics", 85, f"{client['name']}'s closing card")
+                info["end_card"] = burn_end_card(out, vis_end, payload.format)
+                info["client"] = client["name"]
+            from app.services import elevenlabs_service as el
 
-                want_music = payload.ai_music if payload.ai_music is not None else (eplan.get("music") == "compose" and not music)
-                if want_music and el.key():
-                    from app.services import elevenlabs_service as el
+            want_music = payload.ai_music if payload.ai_music is not None else (eplan.get("music") == "compose" and not music)
+            if want_music and el.key():
+                set_progress(task_id, "ElevenLabs is composing music for your edit", 85, "Original score that follows the cuts")
+                bed = el.safe(el.video_to_music, out, out.with_suffix(".music.mp3"),
+                              (eplan.get("music_prompt") or f"Music for a {style} edit.")
+                              + (f" User asked: {payload.instructions}" if payload.instructions else ""),
+                              eplan.get("music_tags") or None)
+                if bed:
+                    _mix_music(out, bed, eplan.get("music_level") or (0.12 if style == "speech" else 0.6))
+                    info["ai_music"] = True
+                else:
+                    info["ai_music_note"] = "ElevenLabs music failed, so the edit keeps its own sound."
+            cues = info.pop("cues", [])
+            if eplan.get("sfx") == "light":
+                cues = [c for c in cues if c.get("kind") in ("hit", "boom", "riser")] or cues[:3]
+            if payload.sfx and cues and eplan.get("sfx") != "none":
+                from app.services.sfx_service import add_sfx
 
-                    set_progress(task_id, "ElevenLabs is composing music for your edit", 85, "Original score that follows the cuts")
-                    bed = el.safe(el.video_to_music, out, out.with_suffix(".music.mp3"),
-                                  (eplan.get("music_prompt") or f"Music for a {style} edit.")
-                                  + (f" User asked: {payload.instructions}" if payload.instructions else ""),
-                                  eplan.get("music_tags") or None)
-                    if bed:
-                        _mix_music(out, bed, eplan.get("music_level") or (0.12 if style == "speech" else 0.6))
-                        info["ai_music"] = True
-                    else:
-                        info["ai_music_note"] = "ElevenLabs music failed, so the edit keeps its own sound."
-                cues = info.pop("cues", [])
-                if eplan.get("sfx") == "light":
-                    cues = [c for c in cues if c.get("kind") in ("hit", "boom", "riser")] or cues[:3]
-                if payload.sfx and cues and eplan.get("sfx") != "none":
-                    from app.services.sfx_service import add_sfx
+                set_progress(task_id, "Sound effects", 92, "Hits on flashes, whooshes on cuts, ducked under voice")
+                info["sfx"] = add_sfx(out, cues, float(info["duration"]), voice_safe=style == "speech")
+            if understood:
+                info["understood"] = understood
+            info["requested"] = {"seconds": payload.target_seconds, "from": rs, "to": re_}
+            info["instructions"] = payload.instructions
+            set_progress(task_id, "Checking the finished video", 97, "Length, size, black frames, sound, captions")
+            from app.services.qc_service import inspect
 
-                    set_progress(task_id, "Sound effects", 92, "Hits on flashes, whooshes on cuts, ducked under voice")
-                    info["sfx"] = add_sfx(out, cues, float(info["duration"]), voice_safe=style == "speech")
-                if understood:
-                    info["understood"] = understood
-                info["requested"] = {"seconds": payload.target_seconds, "from": rs, "to": re_}
-                info["instructions"] = payload.instructions
-                # Spec §14: inspect the finished file itself.
-                set_progress(task_id, "Checking the finished video", 97, "Length, size, black frames, sound, captions")
-                from app.services.qc_service import inspect
+            mk = media.keys()
+            info["qc"] = inspect(out, fmt=payload.format, planned=float(info["duration"]), requested=payload.target_seconds,
+                                 source_w=int(media["width"] or 0) if "width" in mk else 0,
+                                 source_h=int(media["height"] or 0) if "height" in mk else 0,
+                                 subtitles_wanted=payload.subtitles, subtitles_burned=bool(info.get("subtitles")),
+                                 has_speech_audio=audio)
+            coh = info.get("coherence") or {}
+            if coh:
+                from app.services.edl import Check
 
-                mk = media.keys()
-                info["qc"] = inspect(out, fmt=payload.format, planned=float(info["duration"]), requested=payload.target_seconds,
-                                     source_w=int(media["width"] or 0) if "width" in mk else 0,
-                                     source_h=int(media["height"] or 0) if "height" in mk else 0,
-                                     subtitles_wanted=payload.subtitles, subtitles_burned=bool(info.get("subtitles")),
-                                     has_speech_audio=audio)
-                coh = info.get("coherence") or {}
-                if coh:
-                    from app.services.edl import Check
+                sc = coh.get("score")
+                st = "PASS" if coh.get("ok") else "WARN"
+                det = (f"Gemini read the finished words as one story: {sc:.0f}/10" if sc is not None else coh.get("problem", ""))
+                if coh.get("problem") and not coh.get("ok"):
+                    det += f" - {coh['problem']}"
+                if coh.get("context_lines_added"):
+                    det += f"; {coh['context_lines_added']} earlier line(s) added so 'this/that/so' make sense"
+                if coh.get("retried"):
+                    det += "; lines were re-picked once to fix the flow"
+                info["qc"]["checks"].append(Check(name="Makes sense on its own", status=st, detail=det).model_dump())
+                if st == "WARN":
+                    if info["qc"]["status"] == "PASS":
+                        info["qc"]["status"] = "WARN"
+                    warn("The story may be hard to follow: " + (coh.get("problem") or "check it"))
+            if rules:
+                from app.services.shot_service import track_faces
 
-                    sc = coh.get("score")
-                    st = "PASS" if coh.get("ok") else "WARN"
-                    det = (f"Gemini read the finished words as one story: {sc:.0f}/10" if sc is not None else coh.get("problem", ""))
-                    if coh.get("problem") and not coh.get("ok"):
-                        det += f" - {coh['problem']}"
-                    if coh.get("context_lines_added"):
-                        det += f"; {coh['context_lines_added']} earlier line(s) added so 'this/that/so' make sense"
-                    if coh.get("retried"):
-                        det += "; lines were re-picked once to fix the flow"
-                    info["qc"]["checks"].append(Check(name="Makes sense on its own", status=st, detail=det).model_dump())
-                    if st == "WARN":
-                        if info["qc"]["status"] == "PASS":
-                            info["qc"]["status"] = "WARN"
-                        warn("The story may be hard to follow: " + (coh.get("problem") or "check it"))
-                if rules:
-                    from app.services.shot_service import track_faces
+                src_track = (track_faces(src, dur, int(media["width"] or 0), int(media["height"] or 0))
+                             if "both_visible" in rules else None)
+                rc = cons.verify(rules, info, out, music_used=bool(info.get("ai_music") or music),
+                                 segments=segs, source_track=src_track)
+                info["qc"]["checks"] += rc
+                info["constraints"] = [cons.RULES[r][0] for r in rules]
+                for c in rc:
+                    if c["status"] == "FAIL":
+                        info["qc"]["status"] = "FAIL"
+                    elif c["status"] == "WARN" and info["qc"]["status"] == "PASS":
+                        info["qc"]["status"] = "WARN"
+                    if c["status"] != "PASS":
+                        warn(f"{c['name']}: {c['detail']}")
+            if info["qc"]["status"] == "FAIL":
+                warn("The finished video failed a quality check - see the report below before using it.")
+            info["warnings"] = take_warnings()
+            return info
 
-                    src_track = (track_faces(src, dur, int(media["width"] or 0), int(media["height"] or 0))
-                                 if "both_visible" in rules else None)
-                    rc = cons.verify(rules, info, out, music_used=bool(info.get("ai_music") or music),
-                                     segments=segs, source_track=src_track)
-                    info["qc"]["checks"] += rc
-                    info["constraints"] = [cons.RULES[r][0] for r in rules]
-                    for c in rc:
-                        if c["status"] == "FAIL":
-                            info["qc"]["status"] = "FAIL"
-                        elif c["status"] == "WARN" and info["qc"]["status"] == "PASS":
-                            info["qc"]["status"] = "WARN"
-                        if c["status"] != "PASS":
-                            warn(f"{c['name']}: {c['detail']}")
-                if info["qc"]["status"] == "FAIL":
-                    warn("The finished video failed a quality check - see the report below before using it.")
-                info["warnings"] = take_warnings()
-                return info
+        def _has_speech() -> bool:
+            return bool(get_transcript(media, task_id))
 
-            def _has_speech() -> bool:
-                return bool(get_transcript(media, task_id))
+        variants = ["cinematic", "high_impact", "documentary"] if payload.versions else [None]
+        results = []
+        for k, v in enumerate(variants):
+            vname = name if v is None else name.replace(".mp4", f"_{v}.mp4")
+            if v:
+                from app.services.edit_planner import VERSIONS
 
-            variants = ["cinematic", "high_impact", "documentary"] if payload.versions else [None]
-            results = []
-            for k, v in enumerate(variants):
-                vname = name if v is None else name.replace(".mp4", f"_{v}.mp4")
-                if v:
-                    from app.services.edit_planner import VERSIONS
+                set_progress(task_id, f"Version {k + 1} of 3: {VERSIONS[v]['label']}", 5 + k * 30, VERSIONS[v]["why"])
+                reset_warnings()
+            one = render_version(v, vname)
+            if v:
+                one = {**one, "variant": v, "label": VERSIONS[v]["label"], "why": VERSIONS[v]["why"]}
+            results.append({"file": vname, **one})
+        info = dict(results[0])
+        if payload.versions:
+            info["versions"] = results
+        from app.services.export_dir import move_in
 
-                    set_progress(task_id, f"Version {k + 1} of 3: {VERSIONS[v]['label']}", 5 + k * 30, VERSIONS[v]["why"])
-                    reset_warnings()
-                one = render_version(v, vname)
-                if v:
-                    one = {**one, "variant": v, "label": VERSIONS[v]["label"], "why": VERSIONS[v]["why"]}
-                results.append({"file": vname, **one})
-            info = dict(results[0])
-            if payload.versions:
-                info["versions"] = results
-            from app.services.export_dir import move_in
+        for r in results:
+            for f in (QUICK_DIR / r["file"], (QUICK_DIR / r["file"]).with_suffix(".ass")):
+                if f.exists():
+                    move_in(f)
+        final_name = info.pop("file")
+        if extra_result:
+            info.update(extra_result)
+        info["media_ids"] = [s["media_id"] for s in sources_meta]
+        _JOBS[task_id] = {"status": "done", "file": final_name, **info}
+        set_progress(task_id, "Done", 100, "Your clip is ready", status="completed")
+        log_activity("quick", f"Quick Create made {final_name} from media {[s['media_id'] for s in sources_meta]}"
+                     + (" (3 versions)." if payload.versions else "."))
+    except Exception as exc:  # noqa: BLE001
+        _JOBS[task_id] = {"status": "failed", "error": str(exc)}
+        set_progress(task_id, "Failed", 100, str(exc)[:200], status="failed")
 
-            for r in results:  # finished: the video (and its captions file) go to the export folder
-                for f in (QUICK_DIR / r["file"], (QUICK_DIR / r["file"]).with_suffix(".ass")):
-                    if f.exists():
-                        move_in(f)
-            final_name = info.pop("file")
-            _JOBS[task_id] = {"status": "done", "file": final_name, **info}
-            set_progress(task_id, "Done", 100, "Your clip is ready", status="completed")
-            log_activity("quick", f"Quick Create made {final_name} from media {media_id}"
-                         + (" (3 versions)." if payload.versions else "."))
-        except Exception as exc:  # noqa: BLE001 - surface any render error to the user
+
+@router.post("/drive/auto-edit")
+def start_drive_auto_edit(payload: DriveAutoEditRequest):
+    """Analyze an entire shared Google Drive folder (or single Drive file), download needed videos, and edit them with Gemini AI."""
+    from app.services.drive_import_service import import_drive, is_drive_url, list_drive, rank_thumbnails
+
+    if not is_drive_url(payload.url):
+        raise HTTPException(status_code=400, detail="That doesn't look like a Google Drive folder or file link.")
+    if not payload.permission_confirmed:
+        raise HTTPException(status_code=403, detail="Confirm these Drive videos are yours (or you have rights to edit them).")
+
+    task_id = f"driveedit-{uuid.uuid4().hex[:10]}"
+    name = f"quick_drive_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
+    _JOBS[task_id] = {"status": "running", "file": name}
+    set_progress(task_id, "Analyzing Drive folder", 3, "Listing videos in Drive link")
+
+    def work() -> None:
+        try:
+            files = list_drive(payload.url)
+            if not files:
+                raise RuntimeError("No video files found in that Drive link (set Share -> General access -> 'Anyone with the link').")
+
+            if payload.file_ids:
+                want_set = set(payload.file_ids)
+                chosen = [f for f in files if f["id"] in want_set]
+                if not chosen:
+                    chosen = files[:payload.max_videos]
+            elif len(files) > 1:
+                set_progress(task_id, f"Gemini is analyzing {len(files)} Drive videos", 8, "Ranking every clip in folder against your edit brief")
+                try:
+                    ranked = rank_thumbnails(files, payload.instructions.strip())
+                    chosen = ranked[:payload.max_videos]
+                except Exception as exc:  # noqa: BLE001
+                    log_activity("quick", f"Drive folder Gemini rank fallback: {exc}", level="warning")
+                    chosen = files[:payload.max_videos]
+            else:
+                chosen = files
+
+            resolved_ids: list[int] = []
+            to_download_ids: list[str] = []
+            for f in chosen:
+                if f.get("already_downloaded") and f.get("media_id"):
+                    resolved_ids.append(int(f["media_id"]))
+                else:
+                    to_download_ids.append(f["id"])
+
+            if to_download_ids:
+                dl_ids = import_drive(
+                    payload.url,
+                    progress=lambda n, t, msg: set_progress(
+                        task_id,
+                        "Downloading analyzed Drive clips",
+                        15 + int(20 * (n / max(1, t))),
+                        f"{min(int(n) + 1, t)}/{t} - {msg}",
+                    ),
+                    only_ids=to_download_ids,
+                )
+                for mid in dl_ids:
+                    if mid not in resolved_ids:
+                        resolved_ids.append(mid)
+
+            if not resolved_ids:
+                raise RuntimeError("No Drive videos could be loaded into the library for editing.")
+
+            sources_meta = _load_sources_meta(resolved_ids)
+            edit_req = AutoEditRequest(**payload.model_dump(include=set(AutoEditRequest.model_fields.keys())))
+            extra = {
+                "drive_analyzed_count": len(files),
+                "drive_selected_files": [f["name"] for f in chosen],
+            }
+            _run_auto_edit_pipeline(task_id, sources_meta, edit_req, name, extra_result=extra)
+        except Exception as exc:  # noqa: BLE001
             _JOBS[task_id] = {"status": "failed", "error": str(exc)}
             set_progress(task_id, "Failed", 100, str(exc)[:200], status="failed")
 
     threading.Thread(target=work, daemon=True).start()
+    return {"task_id": task_id, "formats": list(FORMATS)}
+
+
+@router.post("/{media_id}/auto-edit")
+def start_auto_edit(media_id: int, payload: AutoEditRequest):
+    ordered_ids = [int(x) for x in payload.media_ids if int(x) > 0]
+    if media_id not in ordered_ids:
+        ordered_ids = [media_id, *ordered_ids]
+    sources_meta = _load_sources_meta(ordered_ids)
+
+    task_id = f"quick-{uuid.uuid4().hex[:10]}"
+    name = f"quick_{media_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
+    _JOBS[task_id] = {"status": "running", "file": name}
+    set_progress(task_id, "Starting", 2, "Preparing your video")
+
+    threading.Thread(
+        target=_run_auto_edit_pipeline,
+        args=(task_id, sources_meta, payload, name),
+        daemon=True,
+    ).start()
     return {"task_id": task_id, "formats": list(FORMATS)}
 
 
@@ -636,7 +793,9 @@ def get_file(name: str, download: bool = False):
     path = _edit_path(name)
     if not path.exists():
         raise HTTPException(status_code=404, detail="File not found.")
-    return FileResponse(str(path), media_type="video/mp4", filename=name if download else None)
+    if download:
+        return FileResponse(str(path), media_type="video/mp4", filename=name)
+    return FileResponse(str(path), media_type="video/mp4", content_disposition_type="inline")
 
 
 class LinksRequest(BaseModel):
@@ -748,6 +907,47 @@ def _bg(task_id: str, fn):
     set_progress(task_id, "Starting", 2, "Getting ready")
     threading.Thread(target=run, daemon=True).start()
     return {"task_id": task_id}
+
+
+@router.get("/drive/preview/{file_id}")
+def stream_drive_preview(file_id: str, request: Request):
+    """Stream a shared public Google Drive video directly for pre-download browser preview with Range seeking."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{10,80}", file_id):
+        raise HTTPException(status_code=400, detail="Invalid Drive file ID.")
+    import httpx
+
+    target = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+    req_headers: dict[str, str] = {"User-Agent": "Mozilla/5.0"}
+    rng = request.headers.get("range")
+    if rng:
+        req_headers["Range"] = rng
+
+    client = httpx.Client(follow_redirects=True, timeout=30.0)
+    upstream = client.send(client.build_request("GET", target, headers=req_headers), stream=True)
+    ct = upstream.headers.get("content-type", "")
+    if upstream.status_code >= 400 or "text/html" in ct:
+        upstream.close()
+        client.close()
+        raise HTTPException(status_code=404, detail="Drive file unavailable for direct stream preview; check 'Anyone with the link'.")
+
+    out_headers: dict[str, str] = {
+        "Accept-Ranges": upstream.headers.get("accept-ranges", "bytes"),
+        "Cache-Control": "no-store",
+    }
+    for h_key in ("content-length", "content-range"):
+        if h_key in upstream.headers:
+            out_headers[h_key.title()] = upstream.headers[h_key]
+
+    def iter_bytes():
+        try:
+            for chunk in upstream.iter_bytes(chunk_size=128 * 1024):
+                yield chunk
+        finally:
+            upstream.close()
+            client.close()
+
+    media_type = ct if ct.startswith("video/") else "video/mp4"
+    return StreamingResponse(iter_bytes(), status_code=upstream.status_code, media_type=media_type, headers=out_headers)
 
 
 @router.post("/drive")

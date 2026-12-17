@@ -15,7 +15,7 @@ from app.services.quality_inspector import assess_source_quality
 
 router = APIRouter(prefix="/media", tags=["media"])
 
-ALLOWED_EXTENSIONS = {".mp4", ".mov", ".mkv"}
+ALLOWED_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}
 ALLOWED_RIGHTS_STATUSES = {
     "pending_review",
     "approved",
@@ -139,7 +139,7 @@ def upload_media(
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported format '{ext}'. Allowed: MP4, MOV, MKV.",
+            detail=f"Unsupported format '{ext}'. Allowed: MP4, MOV, MKV, WEBM, M4V, AVI.",
         )
 
     original_dir = Path(settings.DAASTER_MEDIA_DIR) / "original"
@@ -159,20 +159,38 @@ def upload_media(
                 out.write(chunk)
                 h.update(chunk)
         file_hash = h.hexdigest()
+        dest_path = original_dir / f"{file_hash[:12]}_{original_name}"
         with get_db() as conn:
             existing = conn.execute(
-                "SELECT id, file_name FROM source_media WHERE file_hash = ?",
+                "SELECT * FROM source_media WHERE file_hash = ?",
                 (file_hash,),
             ).fetchone()
-        if existing:
-            temp_path.unlink(missing_ok=True)
-            raise HTTPException(
-                status_code=409,
-                detail=f"Duplicate file already exists as '{existing['file_name']}' (ID {existing['id']}).",
-            )
+            if existing:
+                existing_path = Path(existing["file_path"]) if existing["file_path"] else None
+                if not existing_path or not existing_path.exists():
+                    temp_path.replace(dest_path)
+                    conn.execute(
+                        "UPDATE source_media SET file_path = ? WHERE id = ?",
+                        (str(dest_path), existing["id"]),
+                    )
+                else:
+                    temp_path.unlink(missing_ok=True)
+                if permission_confirmed and (
+                    not existing["permission_confirmed"] or existing["rights_status"] != "approved"
+                ):
+                    conn.execute(
+                        "UPDATE source_media SET permission_confirmed = 1, rights_status = 'approved' WHERE id = ?",
+                        (existing["id"],),
+                    )
+                row = conn.execute(
+                    "SELECT * FROM source_media WHERE id = ?",
+                    (existing["id"],),
+                ).fetchone()
+                res = dict(row)
+                res["already_existed"] = True
+                return res
 
-        dest_path = original_dir / f"{file_hash[:12]}_{original_name}"
-        temp_path.rename(dest_path)
+        temp_path.replace(dest_path)
     except HTTPException:
         raise
     except Exception as exc:
@@ -276,9 +294,81 @@ def approve_rights(media_id: int, payload: RightsUpdateRequest):
     return dict(row)
 
 
+@router.post("/{media_id}/extract-audio")
+def extract_audio_from_media(media_id: int):
+    """Extract clean 48kHz stereo MP3 audio from an uploaded video and save it as an individual audio track."""
+    import re as _re
+    import subprocess
+    from app.services.ffprobe import find_binary
+
+    with get_db() as conn:
+        media = conn.execute("SELECT * FROM source_media WHERE id = ?", (media_id,)).fetchone()
+        if not media:
+            raise HTTPException(status_code=404, detail="Source media not found.")
+        if not media["has_audio"]:
+            raise HTTPException(status_code=400, detail="This video has no audio track to extract.")
+
+        note_tag = f"extracted_from_media:{media_id}"
+        existing = conn.execute(
+            "SELECT * FROM music_library WHERE license_notes = ? ORDER BY id DESC LIMIT 1",
+            (note_tag,),
+        ).fetchone()
+        if existing and Path(existing["file_path"]).exists():
+            return dict(existing)
+
+    src_path = Path(media["file_path"])
+    if not src_path.exists():
+        raise HTTPException(status_code=404, detail="Source video file missing on disk.")
+
+    ffmpeg = find_binary("ffmpeg")
+    if not ffmpeg:
+        raise HTTPException(status_code=500, detail="FFmpeg is not installed.")
+
+    ext_dir = Path(settings.DAASTER_MUSIC_DIR) / "extracted"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = _re.sub(r"[^A-Za-z0-9_-]+", "_", Path(media["file_name"]).stem).strip("_")[:48] or f"media_{media_id}"
+    dest_path = ext_dir / f"extracted_{media_id}_{safe_stem}.mp3"
+
+    proc = subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src_path), "-vn", "-ac", "2", "-ar", "48000", "-b:a", "192k",
+            str(dest_path),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    if proc.returncode != 0 or not dest_path.exists():
+        raise HTTPException(status_code=500, detail=f"Audio extraction failed: {(proc.stderr or '')[-300:]}")
+
+    meta = probe_media(dest_path)
+    title = f"Audio: {Path(media['file_name']).stem[:55]}"
+    with get_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO music_library (
+                title, file_name, file_path, category, duration_seconds,
+                license_confirmed, license_notes
+            ) VALUES (?, ?, ?, 'extracted_audio', ?, 1, ?)
+            """,
+            (
+                title,
+                dest_path.name,
+                str(dest_path),
+                meta.get("duration_seconds") or media["duration_seconds"],
+                f"extracted_from_media:{media_id}",
+            ),
+        )
+        row = conn.execute("SELECT * FROM music_library WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+    log_activity("media", f"Extracted individual audio track from media #{media_id} -> '{dest_path.name}'.")
+    return dict(row)
+
+
 @router.get("/{media_id}/stream")
 def stream_media(media_id: int):
-    """Stream an authorised source video file with Range support for the Clip Editor preview."""
+    """Stream an authorised source video file inline with proper MIME type & byte-Range seeking."""
+    import mimetypes
+
     with get_db() as conn:
         media = conn.execute(
             "SELECT file_path, file_name FROM source_media WHERE id = ?", (media_id,)
@@ -288,7 +378,10 @@ def stream_media(media_id: int):
     path = Path(media["file_path"])
     if not path.exists():
         raise HTTPException(status_code=404, detail="Source video file missing on disk.")
-    return FileResponse(path=str(path), filename=media["file_name"], media_type="video/mp4")
+    mime, _ = mimetypes.guess_type(str(path))
+    if not mime or not mime.startswith("video/"):
+        mime = "video/quicktime" if path.suffix.lower() == ".mov" else "video/mp4"
+    return FileResponse(path=str(path), media_type=mime, content_disposition_type="inline")
 
 
 @router.delete("/{media_id}")

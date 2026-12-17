@@ -5,28 +5,33 @@ import CaptionReview from "@/components/CaptionReview";
 import EditFeedback from "@/components/EditFeedback";
 import ClientPicker from "@/components/ClientPicker";
 import ReferenceReel from "@/components/ReferenceReel";
-import MultiSourcePicker from "@/components/MultiSourcePicker";
 import PreferencesPanel from "@/components/PreferencesPanel";
-import { Search, Upload, Wand2, Download, ExternalLink, CheckCircle2, Loader2, RotateCcw, FileText, Trophy, Film } from "lucide-react";
+import MediaDeckPreview from "@/components/MediaDeckPreview";
+import CapCutStudio, { type InitialStudioClip } from "@/components/CapCutStudio";
+import { Search, Wand2, Download, ExternalLink, CheckCircle2, Loader2, RotateCcw, FileText, Trophy, Music, Upload, Volume2, VolumeX, SlidersHorizontal } from "lucide-react";
 import {
   DiscoveryCandidate,
   SourceMedia,
+  MusicTrack,
   getDiscoveredVideos,
   getMediaList,
+  getMusicList,
   getQuickJob,
   getTaskProgress,
   getEditingGuides,
   mediaStreamUrl,
+  drivePreviewStreamUrl,
   uploadEditingGuide,
+  extractAudioFromMedia,
+  uploadAudioFile,
   importQuickLinks,
   LinkItem,
   QuickJob,
   quickFileUrl,
   searchDiscovery,
+  startDriveAutoEdit,
   startQuickEdit,
-  uploadMedia,
   importDrive,
-  combineVideos,
   browseDrive,
   type DriveFile,
   rankLibrary,
@@ -96,16 +101,14 @@ export default function QuickCreatePage() {
   // Step 2 - video
   const [library, setLibrary] = useState<SourceMedia[]>([]);
   const [selected, setSelected] = useState<SourceMedia | null>(null);
-  const [sfxOn, setSfxOn] = useState(true);
+  const [sfxOn, setSfxOn] = useState(false);
   const [refReel, setRefReel] = useState<string | null>(null);
   const [keepWhole, setKeepWhole] = useState(false);
   const [clientId, setClientId] = useState<number | null>(null);
-  const [mgMode, setMgMode] = useState<"auto" | "rich" | "off">("auto");
-  const [multi, setMulti] = useState(false);
+  const [mgMode, setMgMode] = useState<"auto" | "rich" | "off">("off");
   const [multiIds, setMultiIds] = useState<number[]>([]);
-  const [files, setFiles] = useState<File[]>([]);
-  const [rightsOk, setRightsOk] = useState(false);
-  const [uploading, setUploading] = useState(false);
+  const [extractMsg, setExtractMsg] = useState<string | null>(null);
+  const [chatHistory, setChatHistory] = useState<{ role: string; content: string }[]>([]);
   // Step 3 - make
   const [length, setLength] = useState(30);
   const [fromT, setFromT] = useState("");
@@ -116,6 +119,11 @@ export default function QuickCreatePage() {
   const [follow, setFollow] = useState(true);
   const [vIdx, setVIdx] = useState(0);
   const [aiMusic, setAiMusic] = useState<boolean | undefined>(undefined);
+  const [musicList, setMusicList] = useState<MusicTrack[]>([]);
+  const [musicId, setMusicId] = useState<number | null>(null);
+  const [musicVol, setMusicVol] = useState<number>(0.35);
+  const [removeOriginalAudio, setRemoveOriginalAudio] = useState(false);
+  const [showTweakStudio, setShowTweakStudio] = useState(false);
   const [instructions, setInstructions] = useState("");
   const [refIds, setRefIds] = useState<string[]>([]);
   const [format, setFormat] = useState<Format>("vertical");
@@ -157,6 +165,11 @@ export default function QuickCreatePage() {
       .catch((e) => {
         if (alive) setError(e instanceof Error ? e.message : "Could not load your videos");
       });
+    getMusicList()
+      .then((res) => {
+        if (alive) setMusicList(res.tracks);
+      })
+      .catch(() => undefined);
     return () => {
       alive = false;
       if (poll.current) clearInterval(poll.current);
@@ -199,7 +212,6 @@ export default function QuickCreatePage() {
             const lib = await loadLibrary();
             const made = lib?.find((m) => m.id === j.media_id);
             if (made) setSelected(made);
-            setMulti(false);
             setMultiIds([]);
             setBgMsg("Combined into one video. It's selected - now make your clip in step 3.");
             return;
@@ -266,38 +278,73 @@ export default function QuickCreatePage() {
     }
   }
 
-  async function handleUpload() {
-    if (!files.length || !rightsOk) return;
-    setUploading(true);
-    setError(null);
-    try {
-      const made: SourceMedia[] = [];
-      for (const f of files) {
-        const fd = new FormData();
-        fd.append("file", f);
-        fd.append("permission_confirmed", "true");
-        made.push(await uploadMedia(fd));
+  async function pollQuickTask(task_id: string) {
+    let misses = 0;
+    let lastKey = "";
+    let lastChange = Date.now();
+    const stop = (msg: string) => {
+      if (poll.current) clearInterval(poll.current);
+      setProgress(null);
+      setError(msg);
+    };
+    if (poll.current) clearInterval(poll.current);
+    poll.current = setInterval(async () => {
+      if (Date.now() - lastChange > 10 * 60 * 1000) {
+        stop("No progress for 10 minutes, so this edit was stopped. Press Make my clip again.");
+        return;
       }
-      setFiles([]);
-      await loadLibrary();
-      if (made.length > 1) {
-        setMulti(true);
-        setMultiIds(made.map((m) => m.id));
-      } else setSelected(made[0]);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Upload failed");
-    } finally {
-      setUploading(false);
-    }
+      try {
+        const [p, j] = await Promise.all([getTaskProgress(task_id).catch(() => null), getQuickJob(task_id)]);
+        misses = 0;
+        if (p) {
+          setProgress({ step: p.step, percent: p.percent });
+          const key = `${p.step}|${p.percent}|${p.detail}`;
+          if (key !== lastKey) {
+            lastKey = key;
+            lastChange = Date.now();
+          }
+        }
+        if (j.status !== "running") {
+          if (poll.current) clearInterval(poll.current);
+          setProgress(null);
+          if (j.status === "failed") setError(j.error ?? "Something went wrong");
+          else {
+            setJob(j);
+            const lib = await loadLibrary();
+            if (j.media_ids?.length) {
+              setMultiIds(j.media_ids);
+              const first = lib?.find((m) => m.id === j.media_ids![0]);
+              if (first) setSelected(first);
+            }
+            if (j.understood?.text) {
+              setChatHistory((h) => [...h.slice(-6), { role: "assistant", content: j.understood!.text }]);
+            }
+          }
+        }
+      } catch (err) {
+        misses += 1;
+        const lost = err instanceof Error && /not found/i.test(err.message);
+        if (lost || misses >= 20) {
+          stop(
+            lost
+              ? "This edit was lost because the server restarted. Press Make my clip again."
+              : "Can't reach the DAASTER server. Check it is running, then press Make my clip again."
+          );
+        }
+      }
+    }, 1500);
   }
 
-  async function handleMake() {
-    if (!selected) return;
+  async function handleDriveAnalyzeAndEdit(url: string, opts: { fileIds?: string[]; maxVideos: number }) {
     setError(null);
     setJob(null);
-    setProgress({ step: "Starting", percent: 2 });
+    setProgress({ step: "Analyzing Drive folder", percent: 3 });
     try {
-      const { task_id } = await startQuickEdit(selected.id, {
+      const { task_id } = await startDriveAutoEdit({
+        url,
+        permission_confirmed: true,
+        file_ids: opts.fileIds,
+        max_videos: opts.maxVideos,
         target_seconds: length,
         format,
         style,
@@ -308,57 +355,60 @@ export default function QuickCreatePage() {
         sfx: sfxOn,
         motion_graphics: mgMode,
         reference_id: refReel ?? undefined,
-      keep_whole: keepWhole,
-      client_id: clientId ?? undefined,
+        keep_whole: keepWhole,
+        client_id: clientId ?? undefined,
         ai_music: aiMusic,
+        music_id: musicId ?? undefined,
+        music_volume: musicVol,
+        remove_original_audio: removeOriginalAudio,
         instructions: instructions.trim() || undefined,
+        history: chatHistory.length ? chatHistory : undefined,
+        ref_ids: refIds.length ? refIds : undefined,
+        start_seconds: 0,
+      });
+      await pollQuickTask(task_id);
+    } catch (e) {
+      setProgress(null);
+      setError(e instanceof Error ? e.message : "Could not start Drive analysis");
+    }
+  }
+
+  async function handleMake() {
+    const picked = multiIds.length > 0 ? multiIds : selected ? [selected.id] : [];
+    const primaryId = picked[0];
+    if (!primaryId) return;
+    setError(null);
+    setJob(null);
+    setProgress({ step: "Starting", percent: 2 });
+    try {
+      const { task_id } = await startQuickEdit(primaryId, {
+        target_seconds: length,
+        format,
+        style,
+        subtitles: subs,
+        subtitle_karaoke: karaoke,
+        versions: threeVersions,
+        follow_subject: follow,
+        sfx: sfxOn,
+        motion_graphics: mgMode,
+        reference_id: refReel ?? undefined,
+        keep_whole: keepWhole,
+        client_id: clientId ?? undefined,
+        ai_music: aiMusic,
+        music_id: musicId ?? undefined,
+        music_volume: musicVol,
+        remove_original_audio: removeOriginalAudio,
+        media_ids: picked,
+        instructions: instructions.trim() || undefined,
+        history: chatHistory.length ? chatHistory : undefined,
         ref_ids: refIds.length ? refIds : undefined,
         start_seconds: toSec(fromT) ?? 0,
         end_seconds: toSec(toT),
       });
-      let misses = 0;
-      let lastKey = "";
-      let lastChange = Date.now();
-      const stop = (msg: string) => {
-        if (poll.current) clearInterval(poll.current);
-        setProgress(null);
-        setError(msg);
-      };
-      poll.current = setInterval(async () => {
-        if (Date.now() - lastChange > 10 * 60 * 1000) {
-          stop("No progress for 10 minutes, so this edit was stopped. Press Make my clip again.");
-          return;
-        }
-        try {
-          const [p, j] = await Promise.all([getTaskProgress(task_id).catch(() => null), getQuickJob(task_id)]);
-          misses = 0;
-          if (p) {
-            setProgress({ step: p.step, percent: p.percent });
-            const key = `${p.step}|${p.percent}|${p.detail}`;
-            if (key !== lastKey) {
-              lastKey = key;
-              lastChange = Date.now();
-            }
-          }
-          if (j.status !== "running") {
-            if (poll.current) clearInterval(poll.current);
-            setProgress(null);
-            if (j.status === "failed") setError(j.error ?? "Something went wrong");
-            else setJob(j);
-          }
-        } catch (err) {
-          // ride out a few seconds of hiccups (e.g. the server restarting), then tell the user
-          misses += 1;
-          const lost = err instanceof Error && /not found/i.test(err.message);
-          if (lost || misses >= 20) {
-            stop(
-              lost
-                ? "This edit was lost because the server restarted. Press Make my clip again."
-                : "Can't reach the DAASTER server. Check it is running, then press Make my clip again."
-            );
-          }
-        }
-      }, 1500);
+      if (instructions.trim()) {
+        setChatHistory((h) => [...h.slice(-6), { role: "user", content: instructions.trim() }]);
+      }
+      await pollQuickTask(task_id);
     } catch (e) {
       setProgress(null);
       setError(e instanceof Error ? e.message : "Could not start");
@@ -447,19 +497,30 @@ export default function QuickCreatePage() {
           {bgMsg && <p className="text-sm text-[#FF86BE]">{bgMsg}</p>}
           {drivePreview && (
             <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4" onClick={() => setDrivePreview(null)}>
-              <div className="bg-[#0D0D0D] border border-[#3F3F46] w-full max-w-3xl" onClick={(e) => e.stopPropagation()}>
-                <div className="flex items-center justify-between p-2 text-sm">
-                  <span className="text-white truncate">{drivePreview.name}</span>
-                  <div className="flex gap-3 text-xs">
+              <div className="bg-[#0D0D0D] border border-[#FF86BE] w-full max-w-3xl p-3 space-y-2" onClick={(e) => e.stopPropagation()}>
+                <div className="flex items-center justify-between text-sm">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className={`px-2 py-0.5 text-[10px] font-mono ${drivePreview.already_downloaded ? "bg-emerald-950 text-emerald-300" : "bg-amber-950 text-amber-300"}`}>
+                      {drivePreview.already_downloaded ? "ALREADY DOWNLOADED ✓" : "GOING TO DOWNLOAD (STREAM PREVIEW)"}
+                    </span>
+                    <span className="text-white truncate">{drivePreview.name}</span>
+                  </div>
+                  <div className="flex gap-3 text-xs shrink-0">
                     <button className="underline text-[#FF86BE]" onClick={() => {
                       setDrivePick((p) => (p.includes(drivePreview.id) ? p : [...p, drivePreview.id]));
                       setDrivePreview(null);
-                    }}>{drivePick.includes(drivePreview.id) ? "Selected ✓" : "Select this video"}</button>
+                    }}>{drivePick.includes(drivePreview.id) ? "Selected ✓" : "Select to Download"}</button>
                     <button className="underline text-[#A1A1AA]" onClick={() => setDrivePreview(null)}>Close</button>
                   </div>
                 </div>
-                <iframe src={`https://drive.google.com/file/d/${drivePreview.id}/preview`} className="w-full aspect-video" allow="autoplay" title="Drive preview" />
-                <p className="p-2 text-[11px] text-[#71717A]">Played from Google Drive - nothing is downloaded until you import.</p>
+                {drivePreview.already_downloaded && drivePreview.media_id ? (
+                  <video src={mediaStreamUrl(drivePreview.media_id)} controls autoPlay playsInline className="w-full max-h-[65vh] bg-black" />
+                ) : (
+                  <video src={drivePreviewStreamUrl(drivePreview.id)} controls autoPlay playsInline className="w-full max-h-[65vh] bg-black" />
+                )}
+                <p className="text-[11px] text-[#71717A]">
+                  {drivePreview.already_downloaded ? "Playing downloaded copy on your PC." : "Playing live from Google Drive — nothing downloaded until you click Import."}
+                </p>
               </div>
             </div>
           )}
@@ -534,19 +595,9 @@ export default function QuickCreatePage() {
         </p>
       </Step>
 
-      <Step n={2} title="Choose your video" done={!!selected}>
-        <div className="mb-4">
-          <MultiSourcePicker
-            format={format}
-            onPicked={async (id) => {
-              const lib = await loadLibrary();
-              const m = lib?.find((x) => x.id === id);
-              if (m) setSelected(m);
-            }}
-          />
-        </div>
+      <Step n={2} title="Loaded videos, Drive previews & multi-video selection (+ to add)" done={!!selected || multiIds.length > 0}>
         {library.length > 0 && (
-          <div className="flex flex-wrap items-center gap-3 mb-3">
+          <div className="flex flex-wrap items-center gap-3 mb-4">
             <button type="button" className={ghost} disabled={bgBusy} onClick={() => void runBg(rankLibrary)}>
               {bgBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trophy className="w-4 h-4" />}
               Find my best videos to edit
@@ -556,142 +607,36 @@ export default function QuickCreatePage() {
             </span>
           </div>
         )}
-        {library.length > 1 && (
-          <div className="flex flex-wrap items-center gap-3 mb-3 border border-[#262626] p-3">
-            <label className="flex items-center gap-2 text-sm text-[#D4D4D8]">
-              <input type="checkbox" checked={multi} onChange={(e) => { setMulti(e.target.checked); setMultiIds([]); }} />
-              Combine several videos into one edit
-            </label>
-            {multi && (
-              <>
-                <span className="text-xs text-[#71717A]">Click videos in the order you want them ({multiIds.length} picked).</span>
-                <button
-                  type="button"
-                  className={ghost}
-                  disabled={bgBusy || multiIds.length < 2}
-                  onClick={() => void runBg(() => combineVideos(multiIds, format))}
-                >
-                  {bgBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Film className="w-4 h-4" />}
-                  Combine {multiIds.length} videos
-                </button>
-              </>
-            )}
-            {multi && bgMsg && <span className="w-full text-xs text-[#FF86BE]">{bgMsg}</span>}
-          </div>
-        )}
-        {library.length > 0 && (
-          <div className="grid grid-cols-2 md:grid-cols-3 gap-3 mb-5">
-            {[...library]
-              .sort(
-                (a, b) =>
-                  (rankings.find((r) => r.media_id === b.id)?.score ?? -1) -
-                  (rankings.find((r) => r.media_id === a.id)?.score ?? -1)
-              )
-              .map((m) => {
-              const order = multiIds.indexOf(m.id);
-              const isSel = multi ? order >= 0 : selected?.id === m.id;
-              const rk = rankings.find((r) => r.media_id === m.id);
-              const pos = rk ? [...rankings].sort((a, b) => b.score - a.score).findIndex((r) => r.media_id === m.id) + 1 : 0;
-              return (
-                <button
-                  key={m.id}
-                  onClick={() => {
-                    if (multi) {
-                      setMultiIds((ids) => (ids.includes(m.id) ? ids.filter((x) => x !== m.id) : [...ids, m.id]));
-                      return;
-                    }
-                    setSelected(m);
-                    if (rk) setStyle(rk.best_style);
-                  }}
-                  title={rk?.summary ? `${rk.summary}${rk.issues ? ` | Issues: ${rk.issues}` : ""}` : m.file_name}
-                  className={`text-left border-2 overflow-hidden transition-colors ${
-                    isSel ? "border-[#FF86BE]" : "border-[#262626] hover:border-[#52525B]"
-                  }`}
-                >
-                  <div className="relative bg-black aspect-video">
-                    <video
-                      src={`${mediaStreamUrl(m.id)}#t=${Math.min(10, (m.duration_seconds ?? 20) / 2)}`}
-                      preload="metadata"
-                      muted
-                      playsInline
-                      loop
-                      className="w-full h-full object-cover"
-                      onMouseEnter={(e) => void e.currentTarget.play().catch(() => undefined)}
-                      onMouseLeave={(e) => e.currentTarget.pause()}
-                    />
-                    {m.duration_seconds ? (
-                      <span className="absolute bottom-1 right-1 bg-black/75 text-white text-[11px] px-1.5 py-0.5">
-                        {Math.floor(m.duration_seconds / 60)}:{String(Math.round(m.duration_seconds % 60)).padStart(2, "0")}
-                      </span>
-                    ) : null}
-                    {rk && (
-                      <span className="absolute top-1 right-1 bg-black/80 text-[#FACC15] text-[11px] px-1.5 py-0.5 flex items-center gap-1">
-                        <Trophy className="w-3 h-3" /> #{pos} · {Math.round(rk.score)} · {rk.best_style}
-                      </span>
-                    )}
-                    {isSel && (
-                      <span className="absolute top-1 left-1 bg-[#FF86BE] text-black text-[11px] px-1.5 py-0.5 flex items-center gap-1">
-                        <CheckCircle2 className="w-3 h-3" /> {multi ? `#${order + 1}` : "Selected"}
-                      </span>
-                    )}
-                  </div>
-                  <p className={`px-2 py-2 text-xs line-clamp-2 ${isSel ? "bg-[#1F1218] text-white" : "bg-[#0D0D0D] text-[#D4D4D8]"}`}>
-                    {m.file_name.replace(/\.[^.]+$/, "")}
-                  </p>
-                </button>
-              );
-            })}
-          </div>
-        )}
-        {selected && (
-          <div className="mb-5">
-            <p className="text-xs uppercase tracking-wider text-[#71717A] mb-2">Preview</p>
-            <video key={selected.id} src={mediaStreamUrl(selected.id)} controls className="w-full max-h-[50vh] bg-black" />
-            <CaptionReview key={`cr${selected.id}`} mediaId={selected.id} />
-          </div>
-        )}
-        <div className="border border-dashed border-[#3F3F46] p-4 space-y-3">
-          <p className="text-sm text-[#D4D4D8]">Or add new videos (MP4, MOV, MKV) - pick several to combine them into one edit</p>
-          <input
-            type="file"
-            accept=".mp4,.mov,.mkv,video/*"
-            multiple
-            onChange={(e) => setFiles((prev) => [...prev, ...Array.from(e.target.files ?? [])])}
-            className="text-sm text-[#A1A1AA] file:mr-3 file:px-4 file:py-2 file:border-0 file:bg-[#27272A] file:text-white"
-          />
-          <label className={`${ghost} cursor-pointer w-fit`}>
-            <Upload className="w-4 h-4" /> Add a whole folder
-            <input
-              type="file"
-              multiple
-              className="hidden"
-              {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
-              onChange={(e) => {
-                const vids = Array.from(e.target.files ?? []).filter((f) => /\.(mp4|mov|mkv|webm|m4v|avi)$/i.test(f.name));
-                setFiles((prev) => [...prev, ...vids]);
-                e.currentTarget.value = "";
-              }}
-            />
-          </label>
-          {files.length > 0 && (
-            <div className="text-xs text-[#A1A1AA] space-y-1">
-              <p>
-                {files.length} video{files.length > 1 ? "s" : ""} ready to add
-                {files.length > 1 ? " - they'll be picked for combining into one edit" : ""}.{" "}
-                <button type="button" className="underline" onClick={() => setFiles([])}>Clear</button>
-              </p>
-              <p className="truncate">{files.map((f) => f.name).join(", ")}</p>
-            </div>
+        <MediaDeckPreview
+          library={[...library].sort(
+            (a, b) =>
+              (rankings.find((r) => r.media_id === b.id)?.score ?? -1) -
+              (rankings.find((r) => r.media_id === a.id)?.score ?? -1)
           )}
-          <label className="flex items-center gap-2 text-sm text-[#A1A1AA]">
-            <input type="checkbox" checked={rightsOk} onChange={(e) => setRightsOk(e.target.checked)} />
-            I own this video or have permission to use it
-          </label>
-          <button className={ghost} disabled={!files.length || !rightsOk || uploading} onClick={handleUpload}>
-            {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
-            {files.length > 1 ? `Add ${files.length} videos` : "Add video"}
-          </button>
-        </div>
+          pickedIds={multiIds}
+          previewMedia={selected}
+          onSelectPreview={(m) => {
+            setSelected(m);
+            const rk = m ? rankings.find((r) => r.media_id === m.id) : null;
+            if (rk) setStyle(rk.best_style);
+          }}
+          onTogglePick={(m) =>
+            setMultiIds((ids) => (ids.includes(m.id) ? ids.filter((x) => x !== m.id) : [...ids, m.id]))
+          }
+          onRemovePick={(id) => setMultiIds((ids) => ids.filter((x) => x !== id))}
+          onClearPicks={() => setMultiIds([])}
+          onReloadLibrary={loadLibrary}
+          onAudioExtracted={async (trackTitle, tid) => {
+            const updated = await getMusicList();
+            setMusicList(updated.tracks);
+            setMusicId(tid);
+            setExtractMsg(`Extracted "${trackTitle}" and selected!`);
+          }}
+          onAnalyzeAndEditDrive={(url, opts) => void handleDriveAnalyzeAndEdit(url, opts)}
+          driveEditBusy={busy}
+        />
+        {extractMsg && <p className="text-xs text-[#FF86BE] mt-2">{extractMsg}</p>}
+        {selected && <div className="mt-3"><CaptionReview key={`cr${selected.id}`} mediaId={selected.id} /></div>}
       </Step>
 
       <Step n={3} title="Make the clip" done={!!job}>
@@ -802,13 +747,95 @@ export default function QuickCreatePage() {
             )}
           </div>
           <div>
-            <p className="text-xs uppercase tracking-wider text-[#71717A] mb-2">Music</p>
-            <div className="flex gap-2">
-              <button onClick={() => setAiMusic(undefined)} className={aiMusic === undefined ? primary : ghost}>Auto (Gemini decides)</button>
-              <button onClick={() => setAiMusic(false)} className={aiMusic === false ? primary : ghost}>Video&apos;s own sound</button>
-              <button onClick={() => setAiMusic(true)} className={aiMusic === true ? primary : ghost}>Compose with ElevenLabs</button>
+            <p className="text-xs uppercase tracking-wider text-[#71717A] mb-2">Audio, Extracted Tracks &amp; Music</p>
+            <div className="flex flex-wrap gap-2 mb-2">
+              <button onClick={() => setAiMusic(undefined)} className={aiMusic === undefined ? primary : ghost}>Auto</button>
+              <button onClick={() => setAiMusic(false)} className={aiMusic === false ? primary : ghost}>Clip sound only</button>
+              <button onClick={() => setAiMusic(true)} className={aiMusic === true ? primary : ghost}>ElevenLabs</button>
             </div>
-            <p className="text-xs text-[#71717A] mt-1">Original music written to fit the finished edit - no copyright issues.</p>
+            <div className="space-y-2 border border-[#262626] bg-[#0D0D0D] p-3 text-xs">
+              <label className="flex items-center gap-2 text-[#F5F3EF] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={removeOriginalAudio}
+                  onChange={(e) => setRemoveOriginalAudio(e.target.checked)}
+                />
+                {removeOriginalAudio ? <VolumeX className="w-3.5 h-3.5 text-red-400" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-400" />}
+                <span>Remove original clip sound (unchecked = keep each cut clip&apos;s own sound)</span>
+              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={musicId ?? ""}
+                  onChange={(e) => setMusicId(e.target.value ? Number(e.target.value) : null)}
+                  className="flex-1 min-w-[180px] px-2.5 py-1.5 bg-[#161616] border border-[#262626] text-white"
+                >
+                  <option value="">No extracted audio / music overlay</option>
+                  {musicList.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.title} ({t.category})
+                    </option>
+                  ))}
+                </select>
+                {selected?.has_audio && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExtractMsg("Extracting audio...");
+                      void extractAudioFromMedia(selected.id)
+                        .then(async (t) => {
+                          const updated = await getMusicList();
+                          setMusicList(updated.tracks);
+                          setMusicId(t.id);
+                          setExtractMsg(`Extracted "${t.title}" and selected!`);
+                        })
+                        .catch((err) => setExtractMsg(err instanceof Error ? err.message : "Extraction failed"));
+                    }}
+                    className="px-2.5 py-1.5 border border-[#FF86BE] text-[#FF86BE] hover:bg-[#FF86BE] hover:text-black cursor-pointer flex items-center gap-1"
+                  >
+                    <Music className="w-3 h-3" /> Extract Audio
+                  </button>
+                )}
+                <label
+                  className="px-2.5 py-1.5 border border-[#3F3F46] hover:border-[#FF86BE] text-white cursor-pointer flex items-center gap-1"
+                  title="Upload a separate audio/music file (.mp3, .wav, .aac, .m4a, .ogg, .flac)"
+                >
+                  <Upload className="w-3 h-3 text-[#FF86BE]" /> Upload Audio File
+                  <input
+                    type="file"
+                    accept=".mp3,.wav,.aac,.m4a,.ogg,.flac,audio/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!file) return;
+                      setExtractMsg(`Uploading audio "${file.name}"...`);
+                      void uploadAudioFile(file)
+                        .then(async (t) => {
+                          const updated = await getMusicList();
+                          setMusicList(updated.tracks);
+                          setMusicId(t.id);
+                          setExtractMsg(`Uploaded "${t.title}" and selected for audio-high beat sync!`);
+                        })
+                        .catch((err) => setExtractMsg(err instanceof Error ? err.message : "Audio upload failed"));
+                    }}
+                  />
+                </label>
+              </div>
+              {musicId && (
+                <label className="block space-y-1">
+                  <span className="text-[#A1A1AA]">Added Audio Volume: {Math.round(musicVol * 100)}%</span>
+                  <input
+                    type="range"
+                    min={0.05}
+                    max={1.2}
+                    step={0.05}
+                    value={musicVol}
+                    onChange={(e) => setMusicVol(Number(e.target.value))}
+                    className="w-full accent-[#FF86BE]"
+                  />
+                </label>
+              )}
+            </div>
           </div>
         </div>
 
@@ -842,9 +869,15 @@ export default function QuickCreatePage() {
           <input type="checkbox" checked={threeVersions} onChange={(e) => setThreeVersions(e.target.checked)} />
           Make 3 versions to compare: Cinematic, High-impact, Documentary (same moment, about 3x the time)
         </label>
-        <button onClick={handleMake} disabled={!selected || busy} className={`${primary} w-full mt-6 py-4 text-base`}>
+        <button onClick={handleMake} disabled={(!selected && multiIds.length === 0) || busy} className={`${primary} w-full mt-6 py-4 text-base`}>
           {busy ? <Loader2 className="w-5 h-5 animate-spin" /> : <Wand2 className="w-5 h-5" />}
-          {busy ? "Making your clip…" : selected ? "Make my clip" : "Choose a video first"}
+          {busy
+            ? "Gemini AI is editing…"
+            : multiIds.length > 1
+              ? `Send ${multiIds.length} Videos to Gemini AI Editor`
+              : selected || multiIds.length === 1
+                ? "Send Video to Gemini AI Editor"
+                : "Choose 1 or more videos first"}
         </button>
 
         {progress && (
@@ -878,7 +911,7 @@ export default function QuickCreatePage() {
               className={`bg-black mx-auto ${shown.format === "vertical" ? "max-h-[70vh]" : "w-full"}`}
             />
             <p className="text-sm text-[#A1A1AA] text-center">
-              {shown.duration}s (asked {shown.requested?.seconds}s) · {shown.cuts} cuts{shown.flashes ? ` · ${shown.flashes} flashes` : ""}{shown.bpm ? ` · ${shown.bpm} BPM` : ""}{shown.subtitles ? " · subtitles" : ""}
+              {shown.duration}s (asked {shown.requested?.seconds}s) · {shown.cuts} cuts{shown.flashes ? ` · ${shown.flashes} flashes` : ""}{shown.bpm ? ` · ${shown.bpm} BPM` : ""}{shown.audio_sync?.highs_detected ? ` · ${shown.audio_sync.cuts_synced_to_highs}/${shown.audio_sync.highs_detected} cuts locked to audio highs` : ""}{shown.subtitles ? " · subtitles" : ""}
             </p>
             {shown.ai_music_note && <p className="text-xs text-[#A1A1AA] text-center">{shown.ai_music_note}</p>}
             {!!shown.warnings?.length && (
@@ -928,7 +961,8 @@ export default function QuickCreatePage() {
             )}
             {shown.plan && (
               <div className="text-xs text-[#A1A1AA] border border-[#262626] p-3 space-y-1">
-                <p className="text-white">Edit plan from your skills ({shown.plan.source === "gemini" ? "Gemini" : "house default"}): {shown.plan.pace} pace · {shown.plan.grade} grade · flashes {shown.plan.flashes} · music {shown.plan.music} · sfx {shown.plan.sfx}{shown.plan.transitions.length ? " · " + shown.plan.transitions.join(", ") : ""}</p>
+                <p className="text-white">Edit plan from your skills ({shown.plan.source === "gemini" ? "Gemini" : "house default"}): {shown.plan.pace} pace · {shown.plan.grade} grade · flashes {shown.plan.flashes} · music {shown.plan.music} · sfx {shown.plan.sfx}{shown.plan.transitions.length ? " · " + shown.plan.transitions.join(", ") : ""}{shown.plan.gemini_heard_audio ? " · Gemini heard audio" : ""}</p>
+                {shown.plan.audio_sync_strategy && <p className="text-[#FF86BE]">Audio sync: {shown.plan.audio_sync_strategy}</p>}
                 {shown.plan.skills_applied?.map((s) => <p key={s}>• {s}</p>)}
                 {!!shown.plan.skills_loaded?.length && <p>Skills read: {shown.plan.skills_loaded.join(", ")}</p>}
               </div>
@@ -954,14 +988,79 @@ export default function QuickCreatePage() {
                 </ul>
               </div>
             )}
-            <div className="flex gap-3 justify-center">
+            <div className="flex flex-wrap gap-3 justify-center">
               <a href={quickFileUrl(shown.file ?? "", true)} className={primary}>
                 <Download className="w-4 h-4" /> Download MP4
               </a>
               <button onClick={handleMake} className={ghost}>
                 <RotateCcw className="w-4 h-4" /> Make another
               </button>
+              <button
+                type="button"
+                onClick={() => setShowTweakStudio(true)}
+                className="px-4 py-2 border border-[#FF86BE] text-[#FF86BE] hover:bg-[#FF86BE] hover:text-black text-sm font-medium flex items-center gap-1.5 cursor-pointer"
+              >
+                <SlidersHorizontal className="w-4 h-4" /> Tweak in CapCut Studio
+              </button>
             </div>
+          </div>
+        )}
+
+        {!Boolean(shown?.file) && (multiIds.length > 0 || Boolean(selected)) && !showTweakStudio && (
+          <div className="mt-4 flex justify-end">
+            <button
+              type="button"
+              onClick={() => setShowTweakStudio(true)}
+              className="text-xs text-[#A1A1AA] hover:text-[#FF86BE] underline cursor-pointer"
+            >
+              Skip AI and open CapCut Tweak Editor manually
+            </button>
+          </div>
+        )}
+
+        {(showTweakStudio || Boolean(shown?.file)) && (
+          <div className="mt-8 pt-6 border-t border-[#262626] space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-white">Tweak AI Edit in CapCut Studio</h3>
+                <p className="text-xs text-[#71717A]">
+                  Your AI cuts are loaded below — scrub/skip anywhere, trim edges, split, reorder clips, adjust speed/look/text, mix or remove original clip sound, and export.
+                </p>
+              </div>
+              {!Boolean(shown?.file) && (
+                <button
+                  type="button"
+                  onClick={() => setShowTweakStudio(false)}
+                  className={ghost}
+                >
+                  Hide Manual Studio
+                </button>
+              )}
+            </div>
+            <CapCutStudio
+              embedded
+              title="Quick Edit — CapCut Tweak Studio"
+              initialRatio={format === "landscape" ? "16:9" : format === "square" ? "1:1" : "9:16"}
+              initialMusicId={musicId}
+              initialRemoveOriginalAudio={removeOriginalAudio}
+              syncToken={shown?.file ?? `${library.length}_${multiIds.join(",")}_${selected?.id ?? ""}`}
+              initialClips={(() => {
+                const primaryId = (multiIds[0] ?? selected?.id) || 0;
+                const segs = shown?.edl?.segments ?? [];
+                if (segs.length > 0) {
+                  return segs.map((s): InitialStudioClip => ({
+                    media_id: s.media_id ?? primaryId,
+                    in: s.source_in,
+                    out: s.source_out,
+                  }));
+                }
+                const ids = multiIds.length > 0 ? multiIds : selected ? [selected.id] : [];
+                return ids.map((id): InitialStudioClip => {
+                  const m = library.find((x) => x.id === id);
+                  return { media_id: id, in: 0, out: Math.max(1, m?.duration_seconds ?? 15) };
+                });
+              })()}
+            />
           </div>
         )}
       </Step>

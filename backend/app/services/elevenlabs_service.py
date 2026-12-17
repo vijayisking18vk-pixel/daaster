@@ -86,6 +86,25 @@ def video_to_music(video: Path, out_mp3: Path, description: str = "", tags: list
     return out_mp3
 
 
+def text_to_speech(
+    text: str,
+    out_mp3: Path,
+    voice_id: str = "21m00Tcm4TlvDq8ikWAM",
+    model_id: str = "eleven_multilingual_v2",
+) -> Path:
+    """Generate multilingual voiceover audio (Tamil/English) using ELEVENLABS_API_KEY."""
+    r = httpx.post(
+        f"{API}/v1/text-to-speech/{voice_id}",
+        headers={"xi-api-key": key(), "Content-Type": "application/json"},
+        json={"text": text[:4000], "model_id": model_id},
+        timeout=120,
+    )
+    r.raise_for_status()
+    out_mp3.parent.mkdir(parents=True, exist_ok=True)
+    out_mp3.write_bytes(r.content)
+    return out_mp3
+
+
 def safe(fn, *a, **k):
     """Run an ElevenLabs call; return None (and log) instead of failing the edit."""
     if not key():

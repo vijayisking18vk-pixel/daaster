@@ -20,6 +20,8 @@ class GeneratePlanRequest(BaseModel):
     source_end: float | None = None
     highlight_reason: str = ""
     editorial_score: float = 80.0
+    burn_subtitles: bool = False
+    instructions: str = ""
     task_id: str | None = None
 
 
@@ -89,6 +91,9 @@ def create_editorial_plan(media_id: int, payload: GeneratePlanRequest):
         highlight_reason=reason,
         editorial_score=score,
         clip_candidate_id=payload.clip_candidate_id,
+        video_path=media["file_path"],
+        burn_subtitles=payload.burn_subtitles,
+        user_instructions=payload.instructions,
     )
     set_progress(payload.task_id, "3-version editorial plan ready", 100, plan["highlight_id"], status="completed")
     return plan

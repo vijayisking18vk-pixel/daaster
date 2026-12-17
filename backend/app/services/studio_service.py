@@ -253,6 +253,8 @@ def speech_edit(
     rs: float, re_: float, segments: list[dict], task_id: str | None = None,
     music: Path | None = None,
     crop_x: float = 0.5,
+    remove_original_audio: bool = False,
+    music_volume: float = 0.2,
 ) -> dict:
     """Continuous speech clip, edited with jump-zooms on sentence boundaries (no lip-sync breaks)."""
     ffmpeg = find_binary("ffmpeg")
@@ -293,10 +295,16 @@ def speech_edit(
     grade = GRADES[plan["grade"]]
     graph += f"{grade + ',' if grade else ''}fade=t=in:st=0:d=0.3,fade=t=out:st={length - 0.5:.3f}:d=0.5[vout]"
     maps = ["-map", "[vout]"]
-    if media["has_audio"]:
-        mix = (f"[sp];[1:a]atrim=0:{length:.3f},asetpts=PTS-STARTPTS,volume=0.15[bg];"
+    if media["has_audio"] and not remove_original_audio:
+        mv = max(0.0, min(1.5, float(music_volume)))
+        mix = (f"[sp];[1:a]atrim=0:{length:.3f},asetpts=PTS-STARTPTS,volume={mv:.2f}[bg];"
                f"[sp][bg]amix=inputs=2:duration=first:normalize=0,") if music else ","
         graph += (f";[0:a]atrim={start:.3f}:{end:.3f},asetpts=PTS-STARTPTS{mix}"
+                  f"afade=t=out:st={length - 0.6:.3f}:d=0.6,loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[aout]")
+        maps += ["-map", "[aout]"]
+    elif music:
+        mv = max(0.0, min(1.5, float(music_volume))) if not remove_original_audio else 1.0
+        graph += (f";[1:a]atrim=0:{length:.3f},asetpts=PTS-STARTPTS,volume={mv:.2f},"
                   f"afade=t=out:st={length - 0.6:.3f}:d=0.6,loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[aout]")
         maps += ["-map", "[aout]"]
 
@@ -449,6 +457,176 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         return []
     tmp.replace(video)
     return used
+
+
+def story_edit_multi(
+    sources_meta: list[dict],
+    out_path: Path,
+    target: float,
+    fmt: str,
+    task_id: str | None = None,
+    music: Path | None = None,
+    crop_x: float = 0.5,
+    remove_original_audio: bool = False,
+    music_volume: float = 0.2,
+) -> dict:
+    """Multi-video speech/dialogue edit: transcribe all selected videos, ask Gemini to pick strong lines
+    across every video, and stitch each line's exact video + synchronized original sound."""
+    ffmpeg = find_binary("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg is not installed.")
+    width, height = FORMATS.get(fmt, FORMATS["vertical"])
+
+    all_lines: list[dict[str, Any]] = []
+    for s in sources_meta:
+        segs = get_transcript(s["row"], task_id)
+        for seg in segs:
+            txt = str(seg.get("text", "")).strip()
+            st = float(seg.get("start", 0))
+            en = float(seg.get("end", 0))
+            if txt and en - st >= 0.7:
+                all_lines.append({
+                    "media_id": s["media_id"],
+                    "src": s["src"],
+                    "duration": s["duration"],
+                    "has_audio": s["has_audio"],
+                    "start": st,
+                    "end": en,
+                    "text": txt,
+                    "words": seg.get("words") or [],
+                })
+
+    if not all_lines:
+        from app.services.quick_edit_service import auto_edit
+        return auto_edit(
+            sources_meta[0]["src"], sources_meta[0]["duration"], any(x["has_audio"] for x in sources_meta),
+            out_path, target, fmt, task_id, music=music, crop_x=crop_x,
+            extra_sources=[{"media_id": s["media_id"], "src": s["src"], "duration": s["duration"], "has_audio": s["has_audio"]} for s in sources_meta],
+            remove_original_audio=remove_original_audio, music_volume=music_volume,
+        )
+
+    set_progress(task_id, f"Gemini is weaving dialogue across {len(sources_meta)} videos", 45, f"{len(all_lines)} spoken lines")
+    picked_lines: list[dict[str, Any]] = []
+    try:
+        from app.core.config import settings
+        from app.services.gemini_ai import _extract_json_block, _get_client, _log_usage
+        from app.services.editing_guides import user_brief
+        from google.genai import types
+
+        listing = "\n".join(
+            f"{i} [Video #{ln['media_id']}, {ln['start']:.1f}-{ln['end']:.1f}s] {ln['text']}"
+            for i, ln in enumerate(all_lines[:140])
+        )
+        brief = user_brief() or "Select the strongest, cohesive dialogue lines spanning all videos."
+        prompt = (
+            f"Pick an ordered sequence of numbered spoken lines totaling ~{target:.0f}s from these MULTIPLE source videos "
+            f"to form one compelling reel. Include lines from different videos when relevant.\n"
+            f"User brief: {brief}\nLines:\n{listing}\n"
+            'Return JSON only: {"indices":[0, 3, ...]}'
+        )
+        client = _get_client()
+        resp = client.models.generate_content(
+            model=settings.GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.2),
+        )
+        _log_usage("multi_story_select", resp)
+        idxs = json.loads(_extract_json_block(resp.text or "")).get("indices", [])
+        tot = 0.0
+        for idx in idxs:
+            if isinstance(idx, int) and 0 <= idx < len(all_lines):
+                ln = all_lines[idx]
+                d = ln["end"] - ln["start"]
+                if tot > 0 and tot + d > target * 1.15:
+                    break
+                picked_lines.append(ln)
+                tot += d
+    except Exception:
+        picked_lines = []
+
+    if not picked_lines:
+        tot = 0.0
+        for ln in all_lines:
+            d = ln["end"] - ln["start"]
+            picked_lines.append(ln)
+            tot += d
+            if tot >= target:
+                break
+
+    from app.services.shot_service import make_reframer
+    pre_cache: dict[str, str] = {}
+    rf_cache: dict[str, Any] = {}
+    for s in sources_meta:
+        k = str(s["src"])
+        if k not in pre_cache:
+            pre_cache[k] = _detect_crop(ffmpeg, s["src"], s["duration"])
+            rf_cache[k] = make_reframer(s["src"], s["duration"], width, height, crop_x, pre_cache[k])
+
+    inputs: list[str] = []
+    graph = ""
+    off = 1 if music else 0
+    edl_rows: list[dict] = []
+    edit_segs: list[dict] = []
+    t_out = 0.0
+    any_aud = (not remove_original_audio) and any(ln["has_audio"] for ln in picked_lines)
+    for k, ln in enumerate(picked_lines):
+        d = max(0.3, ln["end"] - ln["start"])
+        s_path = Path(ln["src"])
+        inputs += ["-ss", f"{ln['start']:.3f}", "-t", f"{d:.3f}", "-i", str(s_path)]
+        pre = pre_cache[str(s_path)]
+        rf = rf_cache[str(s_path)]
+        base = f"{pre}scale={width}:{height}:force_original_aspect_ratio=increase,{rf.crop(ln['start'], ln['end'])},setsar=1,fps=30,format=yuv420p"
+        graph += f"[{off + k}:v]trim=duration={d:.3f},setpts=PTS-STARTPTS,{base}[v{k}];"
+        if any_aud:
+            if ln["has_audio"]:
+                graph += f"[{off + k}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=duration={d:.3f},asetpts=PTS-STARTPTS,afade=t=in:d=0.02,afade=t=out:st={max(0.0, d - 0.03):.3f}:d=0.03[a{k}];"
+            else:
+                graph += f"anullsrc=r=48000:cl=stereo:d={d:.3f}[a{k}];"
+        edl_rows.append({
+            "media_id": ln["media_id"], "source_duration": round(float(ln["duration"]), 3),
+            "source_in": round(ln["start"], 3), "source_out": round(ln["end"], 3),
+            "output_in": round(t_out, 3), "output_out": round(t_out + d, 3),
+            "sound": "music" if remove_original_audio else "own", "reason": "spoken line across videos",
+        })
+        words_shifted = [
+            {**w, "start": round(max(0.0, float(w["start"]) - ln["start"]) + t_out, 2),
+             "end": round(min(d, float(w["end"]) - ln["start"]) + t_out, 2)}
+            for w in ln.get("words") or [] if "start" in w and "end" in w
+        ]
+        edit_segs.append({"start": round(t_out, 2), "end": round(t_out + d, 2), "text": ln["text"], "words": words_shifted})
+        t_out += d
+
+    graph += "".join(f"[v{k}]" for k in range(len(picked_lines))) + f"concat=n={len(picked_lines)}:v=1:a=0[vout]"
+    maps = ["-map", "[vout]"]
+    if any_aud:
+        graph += ";" + "".join(f"[a{k}]" for k in range(len(picked_lines))) + f"concat=n={len(picked_lines)}:v=0:a=1[ca];"
+        if music:
+            mv = max(0.0, min(1.5, float(music_volume)))
+            graph += f"[0:a]atrim=0:{t_out:.3f},asetpts=PTS-STARTPTS,volume={mv:.2f}[bg];[ca][bg]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[aout]"
+        else:
+            graph += "[ca]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[aout]"
+        maps += ["-map", "[aout]"]
+    elif music:
+        mv = 1.0 if remove_original_audio else max(0.0, min(1.5, float(music_volume)))
+        graph += f";[0:a]atrim=0:{t_out:.3f},asetpts=PTS-STARTPTS,volume={mv:.2f},loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[aout]"
+        maps += ["-map", "[aout]"]
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [ffmpeg, "-hide_banner", "-v", "error", "-y", *(["-i", str(music)] if music else []), *inputs,
+         "-filter_complex", graph, *maps, "-c:v", "libx264", "-g", "30", "-crf", "19", "-preset", "veryfast",
+         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out_path)],
+        capture_output=True, text=True, check=False,
+    )
+    if proc.returncode != 0 or not out_path.exists():
+        raise RuntimeError((proc.stderr or "FFmpeg multi-video speech render failed.")[-500:])
+    return {
+        "style": "speech", "cuts": len(picked_lines), "duration": round(t_out, 2), "format": fmt,
+        "audio_start": None if remove_original_audio else 0.0, "edit_segments": edit_segs,
+        "plan": current_plan("speech"), "reframe": rf_cache[str(sources_meta[0]["src"])].report(),
+        "edl_audio": {"mode": "music" if remove_original_audio else "cut_with_picture"},
+        "edl_segments": edl_rows, "cues": [],
+    }
 
 
 def find_phrase_times(segments: list[dict], phrases: list[str], audio_start: float, length: float) -> list[dict]:
@@ -621,6 +799,8 @@ def story_edit(
     src: Path, media: Any, out_path: Path, target: float, fmt: str,
     rs: float, re_: float, segments: list[dict], task_id: str | None = None,
     music: Path | None = None, crop_x: float = 0.5, variant: str | None = None, shared: dict | None = None,
+    remove_original_audio: bool = False,
+    music_volume: float = 0.2,
 ) -> dict:
     """Speech edit built from the MAIN speaker's lines only (other voices are cut out), chosen by Gemini to
     follow the user's topic, joined in story order with smooth zooms, then remapped captions."""
@@ -780,8 +960,15 @@ def story_edit(
     graph += "".join(f"[v{k}][a{k}]" for k in range(len(spans))) + f"concat=n={len(spans)}:v=1:a=1[cv][ca];"
     grade = GRADES[plan["grade"]]
     graph += f"[cv]{grade + ',' if grade else ''}fade=t=in:st=0:d=0.3,fade=t=out:st={length - 0.5:.3f}:d=0.5[vout];"
-    mix = (f"[ca]asplit[sp][sc];[0:a]atrim=0:{length:.3f},asetpts=PTS-STARTPTS,volume=0.15[bg];"
-           f"[bg][sc]sidechaincompress=threshold=0.03:ratio=6[bgd];[sp][bgd]amix=inputs=2:duration=first:normalize=0,") if music else "[ca]"
+    if remove_original_audio:
+        if music:
+            mix = f"[0:a]atrim=0:{length:.3f},asetpts=PTS-STARTPTS,volume=1.0,"
+        else:
+            mix = f"anullsrc=r=48000:cl=stereo:d={length:.3f},"
+    else:
+        mv = max(0.0, min(1.5, float(music_volume)))
+        mix = (f"[ca]asplit[sp][sc];[0:a]atrim=0:{length:.3f},asetpts=PTS-STARTPTS,volume={mv:.2f}[bg];"
+               f"[bg][sc]sidechaincompress=threshold=0.03:ratio=6[bgd];[sp][bgd]amix=inputs=2:duration=first:normalize=0,") if music else "[ca]"
     graph += (f"{mix}afade=t=out:st={length - 0.6:.3f}:d=0.6,loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[aout]")
     set_progress(task_id, "Rendering", 65, f"{len(spans)} parts of his speech")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -905,3 +1092,173 @@ def burn_images(video: Path, items: list[dict], length: float, fmt: str) -> list
         return []
     tmp.replace(video)
     return used
+
+
+def story_edit_multi(
+    sources_meta: list[dict],
+    out_path: Path,
+    target: float,
+    fmt: str,
+    task_id: str | None = None,
+    music: Path | None = None,
+    crop_x: float = 0.5,
+    remove_original_audio: bool = False,
+    music_volume: float = 0.2,
+) -> dict:
+    """Multi-video speech/dialogue edit: transcribe all selected videos, ask Gemini to pick strong lines
+    across every video, and stitch each line's exact video + synchronized original sound."""
+    ffmpeg = find_binary("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg is not installed.")
+    width, height = FORMATS.get(fmt, FORMATS["vertical"])
+
+    all_lines: list[dict[str, Any]] = []
+    for s in sources_meta:
+        segs = get_transcript(s["row"], task_id)
+        for seg in segs:
+            txt = str(seg.get("text", "")).strip()
+            st = float(seg.get("start", 0))
+            en = float(seg.get("end", 0))
+            if txt and en - st >= 0.7:
+                all_lines.append({
+                    "media_id": s["media_id"],
+                    "src": s["src"],
+                    "duration": s["duration"],
+                    "has_audio": s["has_audio"],
+                    "start": st,
+                    "end": en,
+                    "text": txt,
+                    "words": seg.get("words") or [],
+                })
+
+    if not all_lines:
+        from app.services.quick_edit_service import auto_edit
+        return auto_edit(
+            sources_meta[0]["src"], sources_meta[0]["duration"], any(x["has_audio"] for x in sources_meta),
+            out_path, target, fmt, task_id, music=music, crop_x=crop_x,
+            extra_sources=[{"media_id": s["media_id"], "src": s["src"], "duration": s["duration"], "has_audio": s["has_audio"]} for s in sources_meta],
+            remove_original_audio=remove_original_audio, music_volume=music_volume,
+        )
+
+    set_progress(task_id, f"Gemini is weaving dialogue across {len(sources_meta)} videos", 45, f"{len(all_lines)} spoken lines")
+    picked_lines: list[dict[str, Any]] = []
+    try:
+        from app.core.config import settings
+        from app.services.gemini_ai import _extract_json_block, _get_client, _log_usage
+        from app.services.editing_guides import user_brief
+        from google.genai import types
+
+        listing = "\n".join(
+            f"{i} [Video #{ln['media_id']}, {ln['start']:.1f}-{ln['end']:.1f}s] {ln['text']}"
+            for i, ln in enumerate(all_lines[:140])
+        )
+        brief = user_brief() or "Select the strongest, cohesive dialogue lines spanning all videos."
+        prompt = (
+            f"Pick an ordered sequence of numbered spoken lines totaling ~{target:.0f}s from these MULTIPLE source videos "
+            f"to form one compelling reel. Include lines from different videos when relevant.\n"
+            f"User brief: {brief}\nLines:\n{listing}\n"
+            'Return JSON only: {"indices":[0, 3, ...]}'
+        )
+        client = _get_client()
+        resp = client.models.generate_content(
+            model=settings.GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.2),
+        )
+        _log_usage("multi_story_select", resp)
+        idxs = json.loads(_extract_json_block(resp.text or "")).get("indices", [])
+        tot = 0.0
+        for idx in idxs:
+            if isinstance(idx, int) and 0 <= idx < len(all_lines):
+                ln = all_lines[idx]
+                d = ln["end"] - ln["start"]
+                if tot > 0 and tot + d > target * 1.15:
+                    break
+                picked_lines.append(ln)
+                tot += d
+    except Exception:
+        picked_lines = []
+
+    if not picked_lines:
+        tot = 0.0
+        for ln in all_lines:
+            d = ln["end"] - ln["start"]
+            picked_lines.append(ln)
+            tot += d
+            if tot >= target:
+                break
+
+    from app.services.shot_service import make_reframer
+    pre_cache: dict[str, str] = {}
+    rf_cache: dict[str, Any] = {}
+    for s in sources_meta:
+        k = str(s["src"])
+        if k not in pre_cache:
+            pre_cache[k] = _detect_crop(ffmpeg, s["src"], s["duration"])
+            rf_cache[k] = make_reframer(s["src"], s["duration"], width, height, crop_x, pre_cache[k])
+
+    inputs: list[str] = []
+    graph = ""
+    off = 1 if music else 0
+    edl_rows: list[dict] = []
+    edit_segs: list[dict] = []
+    t_out = 0.0
+    any_aud = (not remove_original_audio) and any(ln["has_audio"] for ln in picked_lines)
+    for k, ln in enumerate(picked_lines):
+        d = max(0.3, ln["end"] - ln["start"])
+        s_path = Path(ln["src"])
+        inputs += ["-ss", f"{ln['start']:.3f}", "-t", f"{d:.3f}", "-i", str(s_path)]
+        pre = pre_cache[str(s_path)]
+        rf = rf_cache[str(s_path)]
+        base = f"{pre}scale={width}:{height}:force_original_aspect_ratio=increase,{rf.crop(ln['start'], ln['end'])},setsar=1,fps=30,format=yuv420p"
+        graph += f"[{off + k}:v]trim=duration={d:.3f},setpts=PTS-STARTPTS,{base}[v{k}];"
+        if any_aud:
+            if ln["has_audio"]:
+                graph += f"[{off + k}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=duration={d:.3f},asetpts=PTS-STARTPTS,afade=t=in:d=0.02,afade=t=out:st={max(0.0, d - 0.03):.3f}:d=0.03[a{k}];"
+            else:
+                graph += f"anullsrc=r=48000:cl=stereo:d={d:.3f}[a{k}];"
+        edl_rows.append({
+            "media_id": ln["media_id"], "source_duration": round(float(ln["duration"]), 3),
+            "source_in": round(ln["start"], 3), "source_out": round(ln["end"], 3),
+            "output_in": round(t_out, 3), "output_out": round(t_out + d, 3),
+            "sound": "music" if remove_original_audio else "own", "reason": "spoken line across videos",
+        })
+        words_shifted = [
+            {**w, "start": round(max(0.0, float(w["start"]) - ln["start"]) + t_out, 2),
+             "end": round(min(d, float(w["end"]) - ln["start"]) + t_out, 2)}
+            for w in ln.get("words") or [] if "start" in w and "end" in w
+        ]
+        edit_segs.append({"start": round(t_out, 2), "end": round(t_out + d, 2), "text": ln["text"], "words": words_shifted})
+        t_out += d
+
+    graph += "".join(f"[v{k}]" for k in range(len(picked_lines))) + f"concat=n={len(picked_lines)}:v=1:a=0[vout]"
+    maps = ["-map", "[vout]"]
+    if any_aud:
+        graph += ";" + "".join(f"[a{k}]" for k in range(len(picked_lines))) + f"concat=n={len(picked_lines)}:v=0:a=1[ca];"
+        if music:
+            mv = max(0.0, min(1.5, float(music_volume)))
+            graph += f"[0:a]atrim=0:{t_out:.3f},asetpts=PTS-STARTPTS,volume={mv:.2f}[bg];[ca][bg]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[aout]"
+        else:
+            graph += "[ca]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[aout]"
+        maps += ["-map", "[aout]"]
+    elif music:
+        mv = 1.0 if remove_original_audio else max(0.0, min(1.5, float(music_volume)))
+        graph += f";[0:a]atrim=0:{t_out:.3f},asetpts=PTS-STARTPTS,volume={mv:.2f},loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[aout]"
+        maps += ["-map", "[aout]"]
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [ffmpeg, "-hide_banner", "-v", "error", "-y", *(["-i", str(music)] if music else []), *inputs,
+         "-filter_complex", graph, *maps, "-c:v", "libx264", "-g", "30", "-crf", "19", "-preset", "veryfast",
+         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out_path)],
+        capture_output=True, text=True, check=False,
+    )
+    if proc.returncode != 0 or not out_path.exists():
+        raise RuntimeError((proc.stderr or "FFmpeg multi-video speech render failed.")[-500:])
+    return {
+        "style": "speech", "cuts": len(picked_lines), "duration": round(t_out, 2), "format": fmt,
+        "audio_start": None if remove_original_audio else 0.0, "edit_segments": edit_segs,
+        "plan": current_plan("speech"), "reframe": rf_cache[str(sources_meta[0]["src"])].report(),
+        "edl_audio": {"mode": "music" if remove_original_audio else "cut_with_picture"},
+        "edl_segments": edl_rows, "cues": [],
+    }

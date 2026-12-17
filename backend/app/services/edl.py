@@ -35,6 +35,8 @@ def take_warnings() -> list[str]:
 # ---------------------------------------------------------------------------- models
 class Segment(BaseModel):
     id: int
+    media_id: int | None = None
+    source_duration: float | None = None
     source_in: float = Field(ge=0)
     source_out: float
     output_in: float = Field(ge=0)
@@ -136,7 +138,7 @@ def build(style: str, source_duration: float, duration: float, audio: AudioPlan,
     words = _words(transcript or [])
     checks: list[Check] = []
 
-    bad = [s.id for s in segments if s.source_out > source_duration + 0.05]
+    bad = [s.id for s in segments if s.source_out > (s.source_duration or source_duration) + 0.05]
     checks.append(Check(name="Inside the source", status="FAIL" if bad else "PASS",
                         detail=f"segments {bad} run past the end" if bad else f"{len(segments)} segments"))
 

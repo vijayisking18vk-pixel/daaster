@@ -117,17 +117,25 @@ export default function MultiSourcePicker({ format, onPicked }: { format: string
 
   return (
     <div className="border border-[#27272A] p-3 space-y-3 text-sm">
-      <p className="text-[#D4D4D8]">Use several videos <span className="text-xs text-[#71717A]">· upload many or a folder, tick the ones you want - they&apos;re edited as one</span></p>
+      <p className="text-[#D4D4D8]">Optional: Combine several videos into one <span className="text-xs text-[#71717A]">· upload several or a folder, then tick which ones to stitch together</span></p>
       <div className="flex flex-wrap items-center gap-3">
         <label className="text-xs underline cursor-pointer">
           Add videos
-          <input type="file" accept="video/*" multiple className="hidden"
-            onChange={(e) => setFiles((p) => [...p, ...Array.from(e.target.files ?? [])])} />
+          <input type="file" accept=".mp4,.mov,.mkv,.webm,.m4v,.avi,video/*" multiple className="hidden"
+            onChange={(e) => {
+              const picked = Array.from(e.target.files ?? []);
+              if (picked.length) setFiles((p) => [...p, ...picked]);
+              e.currentTarget.value = "";
+            }} />
         </label>
         <label className="text-xs underline cursor-pointer">
           Add a whole folder
           <input type="file" multiple className="hidden" {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
-            onChange={(e) => setFiles((p) => [...p, ...Array.from(e.target.files ?? []).filter((f) => VIDEO.test(f.name))])} />
+            onChange={(e) => {
+              const picked = Array.from(e.target.files ?? []).filter((f) => VIDEO.test(f.name));
+              if (picked.length) setFiles((p) => [...p, ...picked]);
+              e.currentTarget.value = "";
+            }} />
         </label>
         {!!files.length && (
           <>

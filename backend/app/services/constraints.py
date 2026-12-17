@@ -15,6 +15,9 @@ RULES: dict[str, tuple[str, list[str]]] = {
     "straight_cuts": ("Straight cuts only", [r"straight cuts?", r"hard cuts?", r"no transitions?", r"simple cuts?", r"only cuts"]),
     "no_music": ("No background music", [r"no (background )?music", r"without (background )?music", r"don'?t add (any )?music", r"no bgm"]),
     "no_sfx": ("No sound effects", [r"no (sound )?effects", r"no sfx", r"without (sound )?effects"]),
+    "no_captions": ("No captions/subtitles", [r"\bno (captions|subtitles)\b", r"\bwithout (captions|subtitles)\b", r"\bdon'?t add (captions|subtitles)\b", r"\bremove (captions|subtitles)\b"]),
+    "no_motion_graphics": ("No motion graphics/titles", [r"\bno (motion graphics?|titles?|overlays?|text pop)\b", r"\bwithout (motion graphics?|titles?|overlays?)\b", r"\bdon'?t add (motion graphics?|titles?)\b", r"\bno graphics\b"]),
+    "no_flashes": ("No flash frames", [r"\bno flash(es)?\b", r"\bwithout flash(es)?\b"]),
     "original_dialogue": ("Original dialogue kept", [r"(preserve|keep) (the )?original (dialogue|speech|audio)", r"don'?t (change|edit) (the )?(dialogue|speech)"]),
     "bold_captions": ("Bold captions", [r"bold (tamil )?(captions|subtitles)"]),
     "tamil_captions": ("Tamil captions", [r"tamil (captions|subtitles)", r"captions in tamil", r"subtitles in tamil"]),
@@ -38,6 +41,13 @@ def enforce(rules: list[str], eplan: dict, payload_update: dict) -> None:
     if "no_sfx" in rules:
         eplan["sfx"] = "none"
         payload_update["sfx"] = False
+    if "no_captions" in rules:
+        payload_update["subtitles"] = False
+    if "no_motion_graphics" in rules:
+        eplan.update(titles_off=True, pops=False, titles=[], keywords=[])
+        payload_update["motion_graphics"] = "off"
+    if "no_flashes" in rules:
+        eplan["flashes"] = "none"
     if "no_zoom" in rules:
         eplan["zoom"] = 0.0
     if "tamil_captions" in rules or "bold_captions" in rules:

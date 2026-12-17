@@ -20,13 +20,11 @@ import {
   Scissors,
   ChevronDown,
   Users,
-  Sparkles,
 } from "lucide-react";
 
 const MAIN_ITEMS = [
   { href: "/create", label: "Quick Create", icon: Wand2 },
   { href: "/editor", label: "Cinematic Editor", icon: Scissors },
-  { href: "/studio", label: "Studio (CapCut)", icon: Sparkles },
   { href: "/clients", label: "Clients", icon: Users },
   { href: "/edits", label: "My Edits", icon: Film },
   { href: "/generated", label: "My Clips", icon: Film },

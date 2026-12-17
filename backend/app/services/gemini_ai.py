@@ -87,19 +87,38 @@ def _get_client() -> genai.Client:
     raw = client.models.generate_content
 
     def patient(*args, **kwargs):
-        """Gemini often answers 503 'high demand' / 429 for a few seconds: wait and try again (5 tries, ~1 min)."""
+        """Cascade across active Gemini models on 503/404/429 without stalling for a full minute."""
         import time
 
         _ = client  # keep the client alive while this call runs (it closes its connection when collected)
-        for k, wait in enumerate((0, 3, 8, 15, 30)):
-            if wait:
-                time.sleep(wait)
-            try:
-                return raw(*args, **kwargs)
-            except Exception as exc:  # noqa: BLE001
-                busy = any(x in str(exc) for x in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded", "500 INTERNAL"))
-                if not busy or k == 4:
-                    raise
+        req_model = kwargs.get("model") or settings.GEMINI_MODEL
+        chain = [req_model]
+        for fb in ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-2.5-flash"):
+            if fb not in chain:
+                chain.append(fb)
+
+        last_exc: Exception | None = None
+        for m_idx, m_name in enumerate(chain):
+            kw = {**kwargs, "model": m_name}
+            for attempt in range(2):
+                if attempt > 0:
+                    time.sleep(1.5)
+                try:
+                    return raw(*args, **kw)
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    msg = str(exc)
+                    transient = any(x in msg for x in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded", "500 INTERNAL"))
+                    not_found = "404" in msg or "NOT_FOUND" in msg
+                    if not_found:
+                        log_activity("gemini", f"{m_name} unavailable (404), trying next model...", level="warning")
+                        break
+                    if not transient:
+                        raise
+                    if attempt == 1:
+                        log_activity("gemini", f"{m_name} busy (503/429), failing over to next model...", level="warning")
+        if last_exc is not None:
+            raise last_exc
         raise RuntimeError("unreachable")
 
     client.models.generate_content = patient

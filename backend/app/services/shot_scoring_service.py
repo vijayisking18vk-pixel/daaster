@@ -113,9 +113,112 @@ def score_shots(src: Path, shots: list[tuple[float, float]], crop: str = "") -> 
             "tier": "A" if avg >= 4 else "B" if avg >= 3 else "C",
             "role": str(s.get("role", "filler")), "note": str(s.get("note", ""))[:60],
         })
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(scored), encoding="utf-8")
+    return scored
+
+
+def score_multi_source_shots(
+    candidates: list[tuple[dict[str, Any], float, float]],
+    crops: dict[str, str] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Score shots across ONE or MULTIPLE source videos together with Gemini Vision."""
+    if not settings.GEMINI_API_KEY.strip() or not candidates:
+        return None
+    ffmpeg = find_binary("ffmpeg")
+    if not ffmpeg:
+        return None
+    from concurrent.futures import ThreadPoolExecutor
+    import hashlib
+    from app.services.editing_guides import user_brief, user_refs
+    from app.services.gemini_ai import _extract_json_block, _get_client, _log_usage
+
+    crops = crops or {}
+    # Evenly sample across all candidates if > MAX_SHOTS so every video stays represented
+    if len(candidates) > MAX_SHOTS:
+        step = len(candidates) / MAX_SHOTS
+        candidates = [candidates[int(i * step)] for i in range(MAX_SHOTS)]
+
+    refs = user_refs()
+    sig_items = [[str(it["src"]), round(a, 2), round(b, 2)] for it, a, b in candidates]
+    key = hashlib.sha1(
+        json.dumps([sig_items, user_brief(), [hashlib.sha1(r).hexdigest() for r in refs]]).encode()
+    ).hexdigest()[:20]
+    cache = Path(settings.DAASTER_OUTPUT_DIR) / "quick" / "cache" / f"mscores_{key}.json"
+    if cache.exists():
+        try:
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            if len(cached) == len(candidates):
+                return [{**row, "item": candidates[idx][0]} for idx, row in enumerate(cached)]
+        except (ValueError, IndexError):
+            pass
+
+    def grab(entry: tuple[dict[str, Any], float, float]) -> bytes:
+        it, a, b = entry
+        s_path = Path(it["src"])
+        return _frame_jpeg(ffmpeg, s_path, a, b, crops.get(str(s_path), ""))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jpgs = list(pool.map(grab, candidates))
+
+    parts: list[Any] = [
+        PROMPT
+        + "\nShots may come from MULTIPLE source videos. Pick the strongest hook, reveals, wide crowd, hero holds, and payoff across ALL videos."
+    ]
+    if user_brief():
+        parts.append(f"USER EDITING BRIEF (follow strictly): {user_brief()}")
+    if refs:
+        parts.append("REFERENCE PHOTOS from the user: prefer shots that match these people, places, looks or moments.")
+        parts += [types.Part.from_bytes(data=r, mime_type="image/jpeg") for r in refs]
+
+    for i, ((it, a, b), jpg) in enumerate(zip(candidates, jpgs)):
+        if not jpg:
+            continue
+        vid_lbl = f"Video #{it.get('media_id') or '?'} ({Path(it['src']).name})"
+        parts.append(f"Shot {i} from {vid_lbl} ({b - a:.1f}s, at {a:.1f}s):")
+        parts.append(types.Part.from_bytes(data=jpg, mime_type="image/jpeg"))
+
+    try:
+        client = _get_client()
+        resp = client.models.generate_content(
+            model=settings.GEMINI_MODEL,
+            contents=parts,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.2,
+                system_instruction=guide_instruction() or None,
+            ),
+        )
+        _log_usage("multi_shot_triage", resp)
+        data = json.loads(_extract_json_block(resp.text or ""))
+    except Exception as exc:  # noqa: BLE001
+        log_activity("quick", f"Multi-video Gemini scoring skipped: {exc}", level="warning")
+        return None
+
+    by_index = {int(s.get("i", -1)): s for s in data.get("shots", []) if isinstance(s, dict)}
+    scored: list[dict[str, Any]] = []
+    cache_rows: list[dict[str, Any]] = []
+    for i, (it, a, b) in enumerate(candidates):
+        s = by_index.get(i, {})
+        vals = {c: max(1, min(5, int(s.get(c, 2) or 2))) for c in CRITERIA}
+        avg = sum(vals.values()) / len(CRITERIA)
+        base_row = {
+            "i": i,
+            "media_id": it.get("media_id"),
+            "start": a,
+            "end": b,
+            **vals,
+            "avg": round(avg, 2),
+            "tier": "A" if avg >= 4 else "B" if avg >= 3 else "C",
+            "role": str(s.get("role", "filler")),
+            "note": str(s.get("note", ""))[:60],
+        }
+        cache_rows.append(base_row)
+        scored.append({**base_row, "item": it})
+
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_text(json.dumps(scored), encoding="utf-8")
+        cache.write_text(json.dumps(cache_rows), encoding="utf-8")
     except OSError:
         pass
     return scored

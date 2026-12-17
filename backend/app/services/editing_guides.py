@@ -114,19 +114,20 @@ def _instruction_block() -> str:
 
 
 def import_zip(zip_path: Path, name: str) -> dict:
-    """Unpack only the Markdown/text files of a kit into the library (no code is extracted or run)."""
+    """Unpack Markdown/text skills from a kit into the library (skipping node_modules/.git/ci noise)."""
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "kit"
     dest = LIBRARY_DIR / slug
     if dest.exists():
         shutil.rmtree(dest)
     count = 0
+    skip_dirs = {"node_modules", ".git", ".github", "__pycache__", ".next", "dist"}
     with zipfile.ZipFile(zip_path) as z:
         for info in z.infolist():
             fn = info.filename
             if info.is_dir() or not fn.lower().endswith((".md", ".txt")):
                 continue
             parts = [p for p in Path(fn).parts if p not in ("", ".", "..")]
-            if not parts or info.file_size > 500_000:
+            if not parts or any(p in skip_dirs for p in parts) or info.file_size > 500_000:
                 continue
             target = dest.joinpath(*parts)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -135,27 +136,65 @@ def import_zip(zip_path: Path, name: str) -> dict:
     return {"library": slug, "files": count, "skills": len(list(dest.rglob("SKILL.md"))) if dest.exists() else 0}
 
 
-STYLE_SKILLS = {  # + the GitHub video skills the user installed (library/github-video-skills, Dec 2026)
-    "smooth": ["reels", "video-shotcraft", "seam-craft", "music-to-video", "cut-the-curve", "edit",
-               "shorts-clip-picker", "hf-motion-doctrine", "animation-principles"],
-    "mass": ["reels", "music-to-video", "fx", "cut-the-curve", "video-shotcraft", "edit",
-             "motion-art-direction", "hf-cut-the-curve", "animation-principles"],
-    "speech": ["talking-head-recut", "captions-overlay", "reels", "edit",
-               "shorts-clip-picker", "ghost-editor", "talking-head-b-roll", "lower-thirds"],
+STYLE_SKILLS = {
+    "smooth": [
+        "ffmpeg-skill", "hyperframes", "seam-craft", "cut-the-curve", "motion-doctrine",
+        "reels", "video-shotcraft", "music-to-video", "edit", "shorts-clip-picker",
+        "hf-motion-doctrine", "animation-principles",
+    ],
+    "mass": [
+        "ffmpeg-skill", "claude-shorts", "reels", "music-to-video", "fx", "cut-the-curve",
+        "video-shotcraft", "edit", "motion-art-direction", "motion-doctrine",
+        "hf-cut-the-curve", "animation-principles",
+    ],
+    "speech": [
+        "ghost-editor", "claude-shorts", "ffmpeg-skill", "talking-head-recut",
+        "captions-overlay", "reels", "edit", "shorts-clip-picker",
+        "talking-head-b-roll", "lower-thirds",
+    ],
 }
 SKILL_BUDGET = 24000
 
 
-def skill_bodies(style: str, brief: str = "") -> tuple[str, list[str]]:
-    """Full text of the library skills that fit this edit: the style's core skills plus any skill
-    the user's instructions name. Returns (text for Gemini, names used)."""
+def _collect_skills() -> dict[str, Path]:
+    skills: dict[str, Path] = {}
+    if not LIBRARY_DIR.exists():
+        return skills
+    for p in LIBRARY_DIR.rglob("SKILL.md"):
+        parent = p.parent.name
+        skills[parent] = p
+        # Also alias root-level repo skills like `ghost-editor-main` -> `ghost-editor`
+        clean = re.sub(r"-(main|master)$", "", parent)
+        if clean and clean not in skills:
+            skills[clean] = p
+    for pack in LIBRARY_DIR.iterdir():
+        if pack.is_dir():
+            readme = next(pack.glob("*/README.md"), None) or next(pack.glob("README.md"), None)
+            if pack.name not in skills and readme:
+                skills[pack.name] = readme
+    return skills
+
+
+MOTION_ONLY_SKILLS = {
+    "hyperframes", "captions-overlay", "motion-art-direction", "motion-doctrine",
+    "hf-motion-doctrine", "animation-principles", "talking-head-b-roll", "lower-thirds",
+    "animated-infographic", "chart-animation", "explainer-video", "javascript-animation",
+    "remotion-video", "repo-launch-video", "oversized-cursor", "changelog-video",
+}
+
+
+def skill_bodies(style: str, brief: str = "", include_motion: bool = True) -> tuple[str, list[str]]:
+    """Full text of the library skills that fit this edit. Motion/caption skills load only when include_motion=True."""
     if not LIBRARY_DIR.exists():
         return "", []
-    skills = {p.parent.name: p for p in LIBRARY_DIR.rglob("SKILL.md")}
+    skills = _collect_skills()
     low = brief.lower()
     named = [n for n in skills if n in low or n.replace("-", " ") in low]
     order = named + [n for n in STYLE_SKILLS.get(style, []) if n not in named]
-    order = [n for n in order if n in skills]
+    order = [
+        n for n in order
+        if n in skills and (include_motion or n not in MOTION_ONLY_SKILLS or n in named)
+    ]
     if not order:
         return "", []
     share = SKILL_BUDGET // len(order)

@@ -123,6 +123,7 @@ export interface SourceMedia {
   has_audio: number;
   file_size_bytes: number;
   created_at: string;
+  already_existed?: boolean;
 }
 
 export interface TranscriptSegment {
@@ -338,6 +339,39 @@ export const updateDiscoveredStatus = (id: number, discovery_status: string) =>
 export const getMediaList = () => fetchJson<{ media: SourceMedia[] }>("/media");
 export const uploadMedia = (formData: FormData) =>
   fetchJson<SourceMedia>("/media/upload", { method: "POST", body: formData });
+
+export function uploadMediaWithProgress(
+  formData: FormData,
+  onProgress?: (pct: number) => void
+): Promise<SourceMedia> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${API_BASE_URL}/media/upload`);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) {
+        onProgress(Math.round((e.loaded / e.total) * 100));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as SourceMedia);
+        } catch {
+          reject(new Error("Invalid upload response from server"));
+        }
+      } else {
+        try {
+          const parsed = JSON.parse(xhr.responseText);
+          reject(new Error(parsed.detail || `Upload failed (${xhr.status})`));
+        } catch {
+          reject(new Error(`Upload failed (${xhr.status})`));
+        }
+      }
+    };
+    xhr.onerror = () => reject(new Error("Network error: could not reach backend upload endpoint"));
+    xhr.send(formData);
+  });
+}
 export const importMediaFolder = (payload: {
   folder_path: string;
   source_url?: string;
@@ -413,6 +447,14 @@ export const updateClipCandidate = (
 export const getMusicList = () => fetchJson<{ tracks: MusicTrack[] }>("/music");
 export const uploadMusic = (formData: FormData) =>
   fetchJson<MusicTrack>("/music/upload", { method: "POST", body: formData });
+export const uploadAudioFile = (file: File, title?: string, category = "epic_cinematic") => {
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("title", (title ?? file.name.replace(/\.[^.]+$/, "")).trim() || "Uploaded Audio");
+  fd.append("category", category);
+  fd.append("license_confirmed", "true");
+  return uploadMusic(fd);
+};
 export const deleteMusic = (id: number) =>
   fetchJson(`/music/${id}`, { method: "DELETE" });
 
@@ -642,6 +684,8 @@ export const createEditorialPlan = (
     clip_candidate_id?: number | null;
     source_start?: number;
     source_end?: number;
+    burn_subtitles?: boolean;
+    instructions?: string;
     task_id?: string;
   }
 ) =>
@@ -714,43 +758,82 @@ export interface QuickJob {
     parts: { from: number; to: number; x: number; x_end?: number; mode: string; seen: number }[] };
   qc?: { status: "PASS" | "WARN" | "FAIL"; checks: { name: string; status: "PASS" | "WARN" | "FAIL"; detail: string }[] };
   edl?: { style: string; duration: number; audio: { mode: string; source_in?: number | null; source_out?: number | null };
-    segments: { id: number; source_in: number; source_out: number; output_in: number; output_out: number; reason: string }[];
+    segments: { id: number; media_id?: number; source_duration?: number; source_in: number; source_out: number; output_in: number; output_out: number; reason: string }[];
     checks: { name: string; status: "PASS" | "WARN" | "FAIL"; detail: string }[] };
   understood?: { text: string; changes: Record<string, unknown> };
   sfx?: unknown;
-  plan?: { style?: string; pace: string; transitions: string[]; grade: string; zoom: number; flashes: string; music?: string; sfx?: string; skills_applied?: string[]; skills_loaded?: string[]; reason?: string; source: string };
+  audio_sync?: {
+    source: string;
+    bpm: number;
+    highs_detected: number;
+    cuts_synced_to_highs: number;
+    high_times?: number[];
+  };
+  plan?: {
+    style?: string;
+    pace: string;
+    transitions: string[];
+    grade: string;
+    zoom: number;
+    flashes: string;
+    music?: string;
+    sfx?: string;
+    skills_applied?: string[];
+    skills_loaded?: string[];
+    reason?: string;
+    audio_sync_strategy?: string;
+    gemini_heard_audio?: boolean;
+    source: string;
+  };
   requested?: { seconds: number; from: number; to: number };
   triage?: { slot: string; shot: number; at: number; avg: number; tier: string; note: string }[];
+  media_ids?: number[];
+  drive_analyzed_count?: number;
+  drive_selected_files?: string[];
 }
-export const startQuickEdit = (
-  mediaId: number,
-  payload: {
-    target_seconds: number;
-    format: "vertical" | "landscape" | "square";
-    style: "mass" | "smooth" | "speech";
-    subtitles: boolean;
-    subtitle_karaoke?: boolean;
-    versions?: boolean;
-    follow_subject?: boolean;
-    sfx?: boolean;
-    motion_graphics?: "auto" | "rich" | "off";
-    reference_id?: string;
-    keep_whole?: boolean;
-    client_id?: number;
-    start_seconds: number;
-    end_seconds?: number;
-    music_id?: number;
-    subtitle_font?: string;
-    subtitle_color?: string;
-    subtitle_highlight?: string;
-    subtitle_size?: number;
-    crop_x?: number;
-    ai_music?: boolean;
-    instructions?: string;
-    ref_ids?: string[];
+export type QuickEditPayload = {
+  target_seconds: number;
+  format: "vertical" | "landscape" | "square";
+  style: "mass" | "smooth" | "speech";
+  subtitles: boolean;
+  subtitle_karaoke?: boolean;
+  versions?: boolean;
+  follow_subject?: boolean;
+  sfx?: boolean;
+  motion_graphics?: "auto" | "rich" | "off";
+  reference_id?: string;
+  keep_whole?: boolean;
+  client_id?: number;
+  start_seconds: number;
+  end_seconds?: number;
+  music_id?: number;
+  subtitle_font?: string;
+  subtitle_color?: string;
+  subtitle_highlight?: string;
+  subtitle_size?: number;
+  crop_x?: number;
+  ai_music?: boolean;
+  media_ids?: number[];
+  remove_original_audio?: boolean;
+  music_volume?: number;
+  instructions?: string;
+  history?: { role: string; content: string }[];
+  ref_ids?: string[];
+};
+export const startQuickEdit = (mediaId: number, payload: QuickEditPayload) =>
+  fetchJson<{ task_id: string }>(`/quick/${mediaId}/auto-edit`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+export const startDriveAutoEdit = (
+  payload: QuickEditPayload & {
+    url: string;
+    permission_confirmed: boolean;
+    file_ids?: string[];
+    max_videos?: number;
   }
 ) =>
-  fetchJson<{ task_id: string }>(`/quick/${mediaId}/auto-edit`, {
+  fetchJson<{ task_id: string }>("/quick/drive/auto-edit", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -796,7 +879,19 @@ export interface BgJob {
   files?: DriveFile[];
   media_id?: number;
 }
-export interface DriveFile { id: string; name: string; thumb: string; score?: number; style?: string; note?: string }
+export interface DriveFile {
+  id: string;
+  name: string;
+  thumb: string;
+  folder?: string;
+  score?: number;
+  style?: string;
+  note?: string;
+  already_downloaded?: boolean;
+  media_id?: number | null;
+}
+export const drivePreviewStreamUrl = (fileId: string) =>
+  `${API_BASE_URL}/quick/drive/preview/${encodeURIComponent(fileId)}`;
 export const browseDrive = (url: string, brief = "") =>
   fetchJson<{ task_id: string }>("/quick/drive/browse", { method: "POST", body: JSON.stringify({ url, brief, rank: true }) });
 export const importDrive = (url: string, fileIds: string[] = []) =>
@@ -840,16 +935,27 @@ export const uploadFont = (fd: FormData) =>
   fetchJson<{ font: string; fonts: string[] }>("/clients/fonts", { method: "POST", body: fd });
 export const clientLogoUrl = (id: number) => `${API_BASE_URL}/clients/${id}/logo`;
 
-// --- Studio (CapCut-style timeline renderer) ---
+// --- Studio (CapCut-style multi-track timeline renderer) ---
+export const extractAudioFromMedia = (mediaId: number) =>
+  fetchJson<MusicTrack>(`/media/${mediaId}/extract-audio`, { method: "POST" });
+export const generateVoiceover = (body: { text: string; title?: string; voice_id?: string }) =>
+  fetchJson<MusicTrack>("/music/generate-voice", { method: "POST", body: JSON.stringify(body) });
+export const musicStreamUrl = (trackId: number) => `${API_BASE_URL}/music/${trackId}/stream`;
+
 export type TimelineClip = {
   media_id: number;
   in: number;
   out: number;
   crop_x?: number;
   crop_y?: number;
+  framing_mode?: "fill" | "fit_blur" | "fit_bars";
   speed?: number;
   volume?: number;
-  transition?: "cut" | "fade" | "fadeblack" | "slideleft" | "slideright" | "wipeleft" | "wiperight" | "flash";
+  mute?: boolean;
+  contrast?: number;
+  saturation?: number;
+  brightness?: number;
+  transition?: "cut" | "fade" | "fadeblack" | "slideleft" | "slideright" | "wipeleft" | "wiperight" | "zoomin" | "flash";
   trans_dur?: number;
   text?: string;
   text_at?: number;
@@ -857,10 +963,54 @@ export type TimelineClip = {
   text_size?: number;
   text_color?: string;
 };
+export type TimelineTextOverlay = {
+  text: string;
+  start: number;
+  end: number;
+  x: number;
+  y: number;
+  size: number;
+  color: string;
+  bg: string;
+  style: "plain" | "shadow" | "outline" | "box";
+};
+export type AudioClip = {
+  track_id: number;
+  start_at: number;
+  in: number;
+  out?: number;
+  volume?: number;
+  fade_in?: number;
+  fade_out?: number;
+};
+export type ImageOverlay = {
+  ref_id: string;
+  at: number;
+  duration: number;
+  x?: number;
+  y?: number;
+  scale?: number;
+  opacity?: number;
+  contrast?: number;
+  saturation?: number;
+  brightness?: number;
+};
 export type TimelineRequest = {
   width?: number; height?: number; fps?: number;
   clips: TimelineClip[];
-  music_id?: number | null; music_vol?: number; name?: string;
+  audio_clips?: AudioClip[];
+  image_overlays?: ImageOverlay[];
+  texts?: TimelineTextOverlay[];
+  music_id?: number | null; music_vol?: number;
+  remove_original_audio?: boolean;
+  zoom?: number;
+  rotate?: number;
+  flip?: boolean;
+  warmth?: number;
+  vignette?: number;
+  fade_in?: number;
+  fade_out?: number;
+  name?: string;
 };
 export const startTimelineRender = (body: TimelineRequest) =>
   fetchJson<{ job_id: string }>("/timeline/render", { method: "POST", body: JSON.stringify(body) });
